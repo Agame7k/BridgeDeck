@@ -30,7 +30,17 @@ Everything the web pages do goes through this JSON API on port 8080, so it can b
 | `POST /api/jobs/clear` | delete all captured jobs |
 | `POST /api/laser/record` | `{"seconds": 30}` (5–120): record LightBurn ↔ laser traffic, decoded (diagnostics) |
 | `GET /api/laser/record` | the recording: packets with time, direction and commands; status polls and ACKs only counted |
-| `GET /api/health` | Bridge CPU temperature, power/throttling flags, load, uptime |
+| `POST /api/autotune` | `{"fps": 15, "budget_mbps": 16}` (both optional): try every MJPEG resolution for ~7 s each and save the sharpest that delivers the frame rate without stalls or corrupt frames inside the bandwidth budget. Old settings are kept if none passes |
+| `GET /api/autotune` | progress and per-resolution results: `fps`, `raw_fps`, `mbps`, `frame_kb`, `max_gap`, `ok`, `why`, plus `best` |
+| `GET /api/speedtest?mb=4` | 1–8 MB of random bytes; the dashboard times it to size the auto-tune budget |
+| `GET /api/health` | Bridge CPU temperature, power/throttling flags, load, uptime, and `boots`: the previous boot (how long it ran, whether it ended with a shutdown, power flags it saw) plus counts over the last 20 boots |
+| `GET /stream?fps=5&who=setup` | `fps` sends this viewer at most that rate (others unaffected); `who` labels it in the viewers list |
+| `GET /api/viewers` | who is watching: `ip`, `agent`, `who`, `fps`, `mbps`, `fps_limit`, `connected_for`; `blocked` devices and `you` (the caller's IP) |
+| `POST /api/viewers/disconnect` | `{"id", "block_minutes": 10}`: end that viewer's stream; with `block_minutes` its device gets 403 for the camera until then (0 = just disconnect) |
+| `POST /api/viewers/allow` | `{"ip"}`: lift a block |
+| `GET /api/wifi` | the last hour of WiFi samples every 10 s: `dbm`, `quality`, `bitrate` (link, Mbit/s), `sending` (Mbit/s out), `retries`. `/api/health` has the latest under `wifi` with a `rating` |
+| `GET /api/camera/events` | the last 100 camera drop-outs, oldest first: `kind` (`unplugged`, `stalled`, `corrupt`, `error`, `missing` at start, `slow` frame rate, `recovered`), `time`, `uptime`, `ran_for` (seconds the camera had been up), `down_for`, `min_fps`, `cpu_temp`. `/api/health` has a summary under `camera_events` |
+| `GET /api/power` | the last 20 boots, oldest first: `uptime`, `ended` (`shutdown` or `power lost or crash`), `power_issues`, `under_voltage`, `current` |
 | `POST /api/laser/scan` | `{"start": "0x200", "count": 256}`. Diagnostic: reads a range of controller memory (idle only, read-only, at most 512 addresses; stops early if the laser gets busy) |
 | `POST /api/laser/home` | LightBurn's Home, byte for byte (laser off, head to 0, 0; idle only) |
 | `POST /api/laser/jog` | `{"dx","dy"}` (relative) or `{"x","y"}` (absolute) in mm, optional `"speed"` mm/s (1–300): laser-off move inside the bed; jogs stop at the edge |

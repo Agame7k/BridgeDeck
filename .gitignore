@@ -24,3 +24,7 @@ jobs/
 
 # Claude Code local files
 .claude/
+power_log.json
+power_log.json.tmp
+camera_events.json
+camera_events.json.tmp

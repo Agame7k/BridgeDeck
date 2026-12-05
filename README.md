@@ -50,6 +50,15 @@ flowchart LR
   overlay, Print and Cut and alignment all work.
 - **Setup page** with live preview, camera / resolution / frame-rate pickers that show what the
   camera really supports, and image controls (exposure, focus, white balance…) saved per camera.
+- **Auto-tune**: one click measures your WiFi, tests every resolution and sets exposure, then
+  keeps the sharpest picture that streams smoothly.
+- **Power history**: remembers under-voltage across reboots, so a Bridge that resets from a
+  weak supply says so on the next start.
+- **WiFi health and viewers**: signal, link speed and what the Bridge sends, a list of everything
+  watching the camera with the WiFi each takes, per-device preview settings (live, lighter, off)
+  and a way to disconnect a viewer.
+- **Camera drop-out log**: disconnects, stalls and frame rate dips with how long the camera had
+  been running, so an overheating camera shows up as a pattern.
 - Serves a *Camera not connected* image instead of a dead stream, with a pulsing dot and a
   "waiting" timer so you can tell the Bridge is alive, and recovers on its own
   when the camera is plugged back in. Idles the camera when nobody is watching.

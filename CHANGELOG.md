@@ -3,6 +3,74 @@
 Versions are the `VERSION` in `lbcam_stream.py` and the name of the update file
 (`lbcam-update-<version>.tar.gz`). Newest first.
 
+## 3.10.1 (2026-12-04)
+
+- WiFi indicator in the top bar on every page (green good, amber fair, red poor), showing the
+  signal in dBm; click it for the details in the Bridge panel.
+
+## 3.10 (2026-12-04)
+
+- **WiFi health** in the Bridge panel: signal (dBm, rated excellent to poor), link speed, band,
+  how much the Bridge is sending and retries, with the last hour as a small graph. Sampled
+  every 10 s, kept in memory only. `GET /api/wifi`.
+- **Preview on this device**: each phone or computer picks its own dashboard preview -
+  Live, Light (5 fps), Slow (1 fps), a snapshot every 5 s, or Off - so a preview doesn't take
+  WiFi from LightBurn. Remembered per browser. Previews also stop in hidden tabs.
+  Any viewer can ask for a lower rate with `/stream?fps=N`.
+- **Viewers** panel: everything watching the camera with the frame rate and WiFi each one
+  gets, and *Disconnect*, which keeps that device off the camera for 10 minutes (LightBurn
+  would reconnect at once otherwise). *Allow again* lifts it.
+
+## 3.9 (2026-12-04)
+
+- **Camera drop-out log**: every time the camera disconnects, stops sending frames, sends
+  corrupt frames or its frame rate falls below half for a few seconds, the Bridge records it
+  with how long the camera had been running, how long it was gone and the Bridge's
+  temperature. Kept across reboots (last 100, `/opt/lbcam/camera_events.json`). Shown in
+  Health and under *Camera drop-outs* in the Camera panel; `GET /api/camera/events`.
+  Drop-outs that bunch up late in long jobs point to an overheating camera.
+- A saved manual exposure is no longer pushed to the camera while auto exposure is on (the
+  camera refuses it, which logged "could not restore control ... Broken pipe" on every start).
+
+## 3.8.3 (2026-12-04)
+
+- No more growing delay on slow WiFi: each viewer's send buffer is about one frame, so a
+  viewer that can't take every frame gets the newest one instead of a queue of old ones.
+  Before, a picture could fall several seconds behind the laser head.
+- The frame rate menu always offers 5, 10, 15 and 20 fps. Many cameras only list 30, which left
+  no way to lower it at higher resolutions.
+- Auto-tune: the WiFi test pauses the page's own preview so it isn't measuring against it, and
+  if every resolution is over the WiFi budget it takes the lightest smooth one instead of
+  giving up.
+
+## 3.8.2 (2026-12-04)
+
+- Auto-tune: some cameras send a black picture in manual exposure. It now compares the result
+  with the camera's own auto exposure and keeps auto exposure when manual looks worse, and it
+  tests resolutions with auto exposure on, so a dark picture can't fake a low bandwidth.
+
+## 3.8.1 (2026-12-04)
+
+- Frame rate limit: a camera running at an odd rate (e.g. 25 fps in dim light) now gives the
+  full 15 fps, not every other frame (12.5).
+
+## 3.8 (2026-12-04)
+
+- **Auto-tune** button (Camera panel): measures the WiFi speed to your browser, tries every
+  resolution the camera offers and keeps the sharpest one that runs smoothly at 15 fps within
+  half that speed, then switches to manual exposure and sets it (and gain, if the light is
+  dim) so the picture sits at mid-grey without blown highlights. Manual exposure also stops
+  dim light from slowing the frame rate. Results per resolution are listed with the reason
+  each was or wasn't picked.
+- The frame rate setting now limits what is sent, not just what the camera is asked for.
+  Many cameras only run at 30 fps; a 15 fps setting now really sends 15, halving the WiFi load.
+
+- The Bridge now remembers its power flags across reboots. The Pi clears them on every boot, so
+  an under-voltage dip that reset it used to leave no trace. They are checked every second and
+  written to the SD card (`/opt/lbcam/power_log.json`, last 20 boots) the moment they change.
+  The dashboard shows how the last boot ended (shut down or abruptly), how long it ran and
+  whether it saw under-voltage, and warns once if it did. Full history at `GET /api/power`.
+
 ## 3.7 (2026-11-27)
 
 The Bridge is powered from the laser, so switching the laser off cuts its power with no

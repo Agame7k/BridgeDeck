@@ -60,6 +60,12 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;padding:16p
 .side{display:flex;flex-direction:column;gap:16px;min-width:0}
 .preview{position:relative;background:#0c0d0f;border-radius:10px;overflow:hidden;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center}
 .preview img{width:100%;height:100%;object-fit:contain;display:block}
+.preview.off img{visibility:hidden}
+.preview.off::after{content:attr(data-off);position:absolute;color:var(--muted);font-size:13px;text-align:center;padding:0 16px}
+.pvBar{display:flex;gap:8px;align-items:center;margin-top:6px;font-size:12px;color:var(--muted)}
+.pvBar select{width:auto;padding:2px 6px;font-size:12px}
+.viewers li{margin:4px 0}.viewers button{padding:2px 8px;font-size:12px;margin-left:6px}
+.spark{width:100%;height:46px;display:block;margin-top:4px}
 .overlay{position:absolute;left:10px;bottom:10px;display:flex;gap:6px;flex-wrap:wrap}
 .tag{background:rgba(0,0,0,.6);color:#fff;font-size:12px;padding:3px 8px;border-radius:6px;font-variant-numeric:tabular-nums}
 #offline{position:sticky;top:0;z-index:60;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:10px 16px;background:var(--bad);color:#fff;font-size:14px}
@@ -168,6 +174,7 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
   <nav class="tabs"><a href="/" id="navSetup">Setup</a><a href="/monitor" id="navMonitor">Monitor</a><a href="/control" id="navControl">Control</a></nav>
   <span class="spacer"></span>
   <button id="soundBtn" title="Play a sound for job and laser alerts">🔕</button>
+  <a class="pill" id="wifiPill" href="/#bridgePanel" title="Bridge WiFi signal - details in the Bridge panel" hidden><span class="dot"></span><span id="wifiPillText">WiFi</span></a>
   <a class="pill" id="laserPill" href="/monitor" title="Laser controller" hidden><span class="dot"></span><span id="laserPillText">Laser</span></a>
   <span class="pill" id="pill"><span class="dot"></span><span id="pilltext">Connecting…</span></span>
 </header>
@@ -175,7 +182,7 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
 
 <main id="setupView">
   <section>
-    <div class="preview"><img id="preview" alt="Camera preview"><div class="overlay" id="tags"></div></div>
+    <div class="preview"><img id="preview" alt="Camera preview"><div class="overlay" id="tags"></div></div><div class="pvBar"><label>Preview on this device</label><select class="pvMode"></select></div>
     <div class="banner" id="banner"></div>
 
     <div class="panel" style="margin-top:16px">
@@ -226,6 +233,13 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
           <button id="restart">Restart camera</button>
         </div>
         <div class="hint" id="cfgHint"></div>
+        <div class="actions"><button id="tune">Auto-tune</button><span class="hint" id="tuneState" style="margin:0;align-self:center"></span></div>
+        <div class="hint">Measures the WiFi, tries every resolution and keeps the sharpest one that runs smoothly at 15 fps, then sets a fixed exposure for the current light. Takes a minute or two; the picture blinks meanwhile.</div>
+        <div class="hint" id="tuneResults"></div>
+        <details id="camEventsBox"><summary class="hint">Camera drop-outs</summary>
+          <div class="hint">Every time the camera disconnected, stalled or slowed down, with how long it had been running. Drop-outs that only come late in long jobs point to the camera overheating.</div>
+          <ul class="hint" id="camEvents" style="margin:4px 0;padding-left:18px"></ul>
+        </details>
       </div>
     </div>
 
@@ -320,7 +334,7 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
 </main>
 <main id="monitorView" class="monitor" hidden>
   <section>
-    <div class="preview"><img id="monPreview" alt="Live camera"><div class="overlay" id="monTags"></div></div>
+    <div class="preview"><img id="monPreview" alt="Live camera"><div class="overlay" id="monTags"></div></div><div class="pvBar"><label>Preview on this device</label><select class="pvMode"></select></div>
 
     <div class="panel job" style="margin-top:16px">
       <h2>Job</h2>
@@ -378,9 +392,19 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
       <div class="body"><dl class="kv" id="ctrlkv"></dl></div>
     </div>
 
-    <div class="panel">
+    <div class="panel" id="bridgePanel">
       <h2>Bridge</h2>
-      <div class="body"><dl class="kv" id="bridgekv"></dl><dl class="kv" id="healthkv"></dl></div>
+      <div class="body"><dl class="kv" id="bridgekv"></dl><dl class="kv" id="healthkv"></dl>
+        <div id="wifiBox" hidden><div class="hint">WiFi signal, last hour (dBm, higher is better) and what the Bridge sends (Mbit/s)</div>
+          <svg class="spark" id="wifiSpark" viewBox="0 0 300 46" preserveAspectRatio="none"></svg></div></div>
+    </div>
+
+    <div class="panel">
+      <h2>Viewers</h2>
+      <div class="body">
+        <div class="hint" style="margin-top:0">Everything watching the camera, and the WiFi each one takes. <i>Disconnect</i> keeps that device off the camera for 10 minutes (LightBurn would otherwise reconnect at once).</div>
+        <ul class="viewers hint" id="viewers" style="padding-left:18px"></ul>
+      </div>
     </div>
 
     <div class="hint" style="padding:0 4px">Status is read the same way LightBurn does, from a separate address so LightBurn's relay is never disturbed. The buttons send commands to the laser; the Bridge only allows each one when it makes sense (Pause while running, Resume while paused, Stop during a job). Never leave a running laser unattended.</div>
@@ -429,7 +453,7 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
     <div class="panel">
       <div class="body">
         <label class="switch"><input type="checkbox" id="cCamOn"> Show camera</label>
-        <div class="preview" id="cCamWrap" style="margin-top:10px" hidden><img id="cCam" alt="Camera"></div>
+        <div class="preview" id="cCamWrap" style="margin-top:10px" hidden><img id="cCam" alt="Camera"></div><div class="pvBar" id="cCamBar" hidden><label>Preview on this device</label><select class="pvMode"></select></div>
       </div>
     </div>
   </section>
@@ -501,11 +525,47 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) link
 function esc(s){ return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function fmtUptime(s){ const h=Math.floor(s/3600), m=Math.floor(s%3600/60); return h ? `${h}h ${m}m` : `${m}m ${s%60}s`; }
 
-/* ---------- preview: one long-lived stream, reconnect if it drops ---------- */
-function startPreview(){
-  const img = $("#preview");
-  img.onerror = () => setTimeout(startPreview, 2000);
-  img.src = "/stream?t=" + Date.now();
+/* ---------- camera previews: what this device shows is set per device ---------- */
+// Each preview is a viewer of its own. On weak WiFi a lighter preview leaves room for LightBurn.
+const PREVIEW_MODES = {live: ["Live", 0], light: ["Light · 5 fps", 5], slow: ["Slow · 1 fps", 1],
+                       snap: ["Snapshot every 5 s", -5], off: ["Off", null]};
+let previewMode = PREVIEW_MODES[localStorage.getItem("previewMode")] ? localStorage.getItem("previewMode") : "live";
+const previews = [];
+function addPreview(img, who, active){ const p = {img, who, active: active || (() => true), timer: null}; previews.push(p); previewStart(p); return p; }
+function previewStop(p){ clearInterval(p.timer); p.timer = null; p.img.onerror = null; p.img.removeAttribute("src"); }
+function previewStart(p){
+  previewStop(p);
+  const box = p.img.closest(".preview"), fps = PREVIEW_MODES[previewMode][1];
+  const on = fps !== null && p.active() && !document.hidden && !previewsPaused;
+  if (box) { box.classList.toggle("off", fps === null); box.dataset.off = "Preview off on this device"; }
+  if (!on) return;
+  if (fps < 0) {  // snapshots: almost no WiFi
+    const load = () => { p.img.src = "/snapshot.jpg?t=" + Date.now(); };
+    load(); p.timer = setInterval(load, -fps * 1000); return;
+  }
+  p.img.onerror = () => { p.img.onerror = null; setTimeout(() => previewStart(p), 3000); checkBlocked(); };
+  p.img.src = `/stream?who=${p.who}${fps ? "&fps=" + fps : ""}&t=${Date.now()}`;
+}
+let previewsPaused = false;
+const previewsSync = () => previews.forEach(previewStart);
+function setPreviewMode(m){
+  previewMode = m; localStorage.setItem("previewMode", m);
+  document.querySelectorAll(".pvMode").forEach(sel => { sel.value = m; });
+  previewsSync();
+}
+document.querySelectorAll(".pvMode").forEach(sel => {
+  sel.innerHTML = Object.entries(PREVIEW_MODES).map(([k, [label]]) => `<option value="${k}">${label}</option>`).join("");
+  sel.value = previewMode;
+  sel.addEventListener("change", () => setPreviewMode(sel.value));
+});
+document.addEventListener("visibilitychange", previewsSync);  // nothing streams to a hidden tab
+async function checkBlocked(){
+  // a preview that keeps failing may have been disconnected from another device
+  let j; try { j = await api("/api/viewers"); } catch(e) { return; }
+  const b = (j.blocked || []).find(x => x.ip === j.you);
+  previews.forEach(p => { const box = p.img.closest(".preview"); if (!box) return;
+    box.classList.toggle("off", !!b || PREVIEW_MODES[previewMode][1] === null);
+    box.dataset.off = b ? `Camera disconnected for this device for ${Math.ceil(b.for / 60)} min (from the Viewers list)` : "Preview off on this device"; });
 }
 
 /* ---------- state polling ---------- */
@@ -634,6 +694,10 @@ function fillFps(prefer){
   const [w, h] = $("#res").value.split("x").map(Number);
   const m = modes.find(m => m.width === w && m.height === h);
   let rates = (m && m.fps.length) ? m.fps.slice() : [5, 10, 15, 20, 30];
+  // the Bridge sends at most the chosen rate whatever the camera runs at, so lower rates
+  // always work - many cameras only list 30, which is too much for WiFi at higher resolutions
+  const top = Math.max(...rates);
+  for (const r of [5, 10, 15, 20]) if (r < top && !rates.includes(r)) rates.push(r);
   if (prefer && !rates.includes(prefer)) rates.push(prefer);
   rates.sort((a,b) => b - a);
   const fs = $("#fps");
@@ -662,6 +726,146 @@ $("#apply").addEventListener("click", async () => {
 $("#restart").addEventListener("click", async () => {
   try { await api("/api/restart", {}); toast("Restarting camera"); lastCtrlSig = ""; } catch(e) { toast(e.message, true); }
 });
+
+/* ---------- auto-tune ---------- */
+function drawTune(t){
+  const btn = $("#tune");
+  btn.disabled = !!t.running;
+  $("#tuneState").textContent = t.running ? t.step : t.error ? "⚠ " + t.error : t.best ? `Picked ${t.best.width}×${t.best.height}` : "";
+  const rows = (t.results || []).map(r => `<li>${r.ok ? "✓" : "✗"} <b>${r.width}×${r.height}</b>` +
+    (r.error ? "" : ` · ${r.fps} fps · ${r.mbps} Mbit/s`) + ` — ${esc(r.why || "")}</li>`);
+  $("#tuneResults").innerHTML = rows.length ? `<ul style="margin:4px 0;padding-left:18px">${rows.join("")}</ul>` : "";
+}
+async function pollTune(){
+  let t; try { t = await api("/api/autotune"); } catch(e) { return; }
+  drawTune(t);
+  if (t.running) setTimeout(pollTune, 1000);
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function measureLink(){
+  // time a 4 MB download from the Bridge: what its WiFi really delivers to a viewer.
+  // This page's own live preview would compete with it, so it pauses meanwhile.
+  previewsPaused = true; previewsSync();
+  try {
+    await sleep(500);
+    const t0 = performance.now();
+    const r = await fetch("/api/speedtest?mb=4&t=" + Date.now(), {cache:"no-store"});
+    const n = (await r.arrayBuffer()).byteLength;
+    return n * 8 / ((performance.now() - t0) / 1000) / 1e6;
+  } finally {
+    previewsPaused = false; previewsSync();
+  }
+}
+async function measureLuma(){
+  // average brightness (0-255) and the share of blown-out pixels in a fresh snapshot
+  await sleep(500);  // let the camera apply the change...
+  await fetch("/snapshot.jpg?t=" + Date.now(), {cache:"no-store"}).then(r => r.blob());  // ...and flush a frame
+  const blob = await fetch("/snapshot.jpg?t=" + Date.now(), {cache:"no-store"}).then(r => r.blob());
+  const img = await createImageBitmap(blob);
+  const c = document.createElement("canvas");
+  c.width = 320; c.height = Math.max(1, Math.round(320 * img.height / img.width));
+  const g = c.getContext("2d"); g.drawImage(img, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height).data;
+  let sum = 0, clip = 0;
+  for (let i = 0; i < d.length; i += 4) { const y = 0.299*d[i] + 0.587*d[i+1] + 0.114*d[i+2]; sum += y; if (y >= 250) clip++; }
+  const n = d.length / 4;
+  return {mean: sum / n, clip: clip / n};
+}
+const LUMA_TARGET = 120, CLIP_MAX = 0.02;
+const tooBright = m => m.mean > LUMA_TARGET || m.clip > CLIP_MAX;
+async function searchControl(c, lo, hi, say, log){
+  // largest value that isn't too bright (log steps suit exposure), ~7 snapshots
+  const setv = async v => { await api("/api/control", {id: c.id, value: Math.round(v)}); };
+  let best = lo, m;
+  for (let i = 0; i < 7 && hi - lo > Math.max(1, c.step || 1); i++) {
+    const mid = log ? Math.sqrt(Math.max(1, lo) * hi) : (lo + hi) / 2;
+    say(`${c.name}: trying ${Math.round(mid)}`);
+    await setv(mid); m = await measureLuma();
+    if (tooBright(m)) hi = mid; else { lo = mid; best = mid; }
+  }
+  await setv(best);
+  return Math.round(best);
+}
+function exposureControls(ctrls){
+  const find = re => ctrls.find(c => re.test(c.name) && !c.readonly);
+  const autoExp = find(/exposure.*auto|auto.*exposure/i);
+  return {autoExp, expAbs: find(/exposure.*(absolute|time)|^exposure$/i), prio: find(/auto.?priority|dynamic.?frame/i),
+          gain: find(/^gain$/i), bright: find(/^brightness$/i),
+          manual: autoExp && autoExp.menu && autoExp.menu.find(o => /manual/i.test(o.label))};
+}
+async function autoExposure(){
+  // camera's own auto exposure: a normal picture for measuring bandwidth, and the fallback
+  const {autoExp, manual} = exposureControls(await api("/api/controls"));
+  if (autoExp && manual && autoExp.value === manual.value) {
+    const auto = autoExp.default !== manual.value ? autoExp.default : (autoExp.menu.find(o => o.value !== manual.value) || {}).value;
+    if (auto != null) { await api("/api/control", {id: autoExp.id, value: auto}); await sleep(1500); }
+  }
+}
+async function tuneBrightness(fps, say){
+  const ctrls = await api("/api/controls");
+  const setc = (c, v) => api("/api/control", {id: c.id, value: v});
+  const {autoExp, expAbs, prio, gain, bright, manual} = exposureControls(ctrls);
+  const out = [];
+  if (manual && expAbs) {
+    const baseline = await measureLuma();  // what auto exposure gives
+    const gain0 = gain && gain.value, prio0 = prio && prio.value, auto0 = autoExp.value;
+    await setc(autoExp, manual.value);          // fixed exposure: steady frame rate, repeatable alignment
+    if (prio) await setc(prio, 0);              // never slow the frame rate down to brighten
+    if (gain) await setc(gain, gain.min);       // least noise first
+    if (bright) await setc(bright, bright.default);
+    const fresh = (await api("/api/controls")).find(c => c.id === expAbs.id) || expAbs;
+    const maxExp = Math.min(fresh.max, Math.floor(10000 / fps * 0.95));  // UVC unit: 100 µs; must fit in one frame
+    const e = await searchControl(fresh, fresh.min, maxExp, say, true);
+    out.push(`exposure ${(e / 10).toFixed(1)} ms`);
+    let m = await measureLuma();
+    if (gain && e >= maxExp * 0.9 && m.mean < LUMA_TARGET * 0.75) {  // still dark at the longest exposure
+      out.push(`gain ${await searchControl(gain, gain.min, gain.max, say, false)}`);
+      m = await measureLuma();
+    }
+    // some cameras give a black or worse picture in manual mode: then keep their auto exposure
+    const off = x => Math.abs(x.mean - LUMA_TARGET) + (x.clip > CLIP_MAX ? 40 : 0);
+    if (m.mean < 15 || off(m) > off(baseline) + 10) {
+      await setc(autoExp, auto0);
+      if (gain) await setc(gain, gain0);
+      if (prio) await setc(prio, prio0);
+      const b = await measureLuma();
+      return `kept auto exposure (manual exposure looked worse on this camera) · level ${Math.round(b.mean)}/255`;
+    }
+  } else if (bright) {
+    out.push(`brightness ${await searchControl(bright, bright.min, bright.max, say, false)}`);
+  } else {
+    return "this camera has no exposure or brightness control";
+  }
+  const m = await measureLuma();
+  return out.join(", ") + ` · level ${Math.round(m.mean)}/255` + (m.clip > CLIP_MAX ? " (some highlights blown)" : "");
+}
+$("#tune").addEventListener("click", async () => {
+  if (!confirm("Auto-tune the camera?\n\nIt measures the WiFi, tries each resolution, then sets exposure for the light it sees now. "
+      + "Point the camera at the bed in your usual working light. The picture blinks for a minute or two; don't run it during a job.")) return;
+  const btn = $("#tune"), say = t => { $("#tuneState").textContent = t; };
+  btn.disabled = true;
+  try {
+    say("Measuring WiFi…");
+    await autoExposure();  // frame sizes (and so bandwidth) only mean something on a normal picture
+    const link = await measureLink();
+    const budget = Math.max(4, Math.min(60, link * 0.6));  // headroom: LightBurn and this page both watch
+    say(`WiFi ${link.toFixed(0)} Mbit/s — testing resolutions…`);
+    drawTune((await api("/api/autotune", {budget_mbps: Math.round(budget * 10) / 10})).tune);
+    let t;
+    do { await sleep(1000); t = await api("/api/autotune"); drawTune(t); } while (t.running);
+    if (!t.best) return;
+    btn.disabled = true;  // drawTune re-enabled it
+    await sleep(1500);
+    for (let i = 0; i < 20 && (await api("/status")).state !== "streaming"; i++) await sleep(500);  // reopened at the new size
+    say("Setting exposure…");
+    const b = await tuneBrightness(t.fps || 15, say);
+    lastCtrlSig = ""; dirty = false;
+    say(`Done: ${t.best.width}×${t.best.height} at ${t.fps} fps (WiFi ${link.toFixed(0)} Mbit/s${t.best.over_budget ? ", slower than this needs" : ""}) · ${b}`);
+    toast("Auto-tune done — re-run LightBurn's camera calibration if the resolution changed");
+  } catch(e) { say("⚠ " + e.message); toast(e.message, true); }
+  finally { btn.disabled = false; }
+});
+pollTune();
 
 /* ---------- image controls ---------- */
 async function renderControls(force){
@@ -949,6 +1153,71 @@ function watchHealth(h){
   if (hot && !prev.hot) notify("warn", "Bridge is running hot", h.temp_c + " °C", true);
   if (power.length && power.join(",") !== prev.power) notify("bad", "Bridge power problem", power.join(", ") + " (check the power supply)", true);
 }
+function camEventText(e){
+  const what = {unplugged:"disconnected", stalled:"stopped sending frames", corrupt:"sent corrupt frames",
+                error:"error", missing:"not found at start", slow:"frame rate dropped", recovered:"back"}[e.kind] || e.kind;
+  let t = what;
+  if (e.kind === "slow") t += ` to ${e.min_fps} fps for ${Math.round(e.lasted)} s`;
+  if (e.kind === "recovered") t += ` after ${Math.round(e.down_for)} s`;
+  if (e.ran_for != null) t += ` after ${fmtUptime(Math.round(e.ran_for))} running`;
+  return t;
+}
+async function loadCamEvents(){
+  let j; try { j = await api("/api/camera/events"); } catch(e) { return; }
+  const ev = (j.events || []).slice(-15).reverse();
+  $("#camEvents").innerHTML = ev.length ? ev.map(e => {
+    const when = e.time > 1.6e9 ? new Date(e.time * 1000).toLocaleString() : `${fmtUptime(e.uptime || 0)} after boot`;
+    return `<li><b>${esc(when)}</b> — ${esc(camEventText(e))}${e.cpu_temp != null ? ` · Bridge ${e.cpu_temp} °C` : ""}</li>`;
+  }).join("") : "<li>No camera drop-outs logged.</li>";
+}
+function viewerName(v, you){
+  const who = {setup: "BridgeDeck setup page", monitor: "BridgeDeck monitor", control: "BridgeDeck phone control"}[v.who];
+  const a = v.agent || "";
+  const app = who || (/lightburn/i.test(a) ? "LightBurn" : /qt|curl|python|wget/i.test(a) ? "app (" + a.split(/[\/ ]/)[0] + ")" : /mozilla/i.test(a) ? "browser" : "viewer");
+  return `${app} · ${v.ip}${v.ip === you ? " (this device)" : ""}`;
+}
+async function loadViewers(){
+  if (document.hidden) return;
+  let j; try { j = await api("/api/viewers"); } catch(e) { return; }
+  const rows = j.viewers.map(v => `<li><b>${esc(viewerName(v, j.you))}</b> — ${v.fps} fps, ${v.mbps} Mbit/s` +
+    `${v.fps_limit ? ` (limited to ${v.fps_limit})` : ""} · ${fmtUptime(v.connected_for)}<button data-kick="${v.id}" data-ip="${esc(v.ip)}">Disconnect</button></li>`);
+  const blocked = (j.blocked || []).map(b => `<li>⛔ ${esc(b.ip)}${b.ip === j.you ? " (this device)" : ""} kept off for ${Math.ceil(b.for / 60)} min<button data-allow="${esc(b.ip)}">Allow again</button></li>`);
+  const total = j.viewers.reduce((t, v) => t + v.mbps, 0);
+  $("#viewers").innerHTML = (rows.concat(blocked).join("") || "<li>Nobody is watching.</li>") +
+    (j.viewers.length > 1 ? `<li>Total: ${total.toFixed(1)} Mbit/s</li>` : "");
+}
+$("#viewers").addEventListener("click", async e => {
+  const k = e.target.closest("button[data-kick]"), a = e.target.closest("button[data-allow]");
+  try {
+    if (k) {
+      const mine = k.dataset.ip === (await api("/api/viewers")).you;
+      if (!confirm(`Disconnect ${k.dataset.ip}${mine ? " — that's THIS device" : ""}?\n\nIt won't get the camera for 10 minutes (Allow again lifts that).`)) return;
+      await api("/api/viewers/disconnect", {id: Number(k.dataset.kick), block_minutes: 10});
+      toast("Disconnected");
+    } else if (a) {
+      await api("/api/viewers/allow", {ip: a.dataset.allow}); toast("Allowed again"); previewsSync();
+    } else return;
+  } catch(err) { toast(err.message, true); }
+  loadViewers();
+});
+async function loadWifi(){
+  let j; try { j = await api("/api/wifi"); } catch(e) { return; }
+  const ss = j.samples || [];
+  $("#wifiBox").hidden = ss.length < 2;
+  if (ss.length < 2) return;
+  const W = 300, H = 46, n = ss.length, x = i => (i / (n - 1)) * W;
+  const sig = ss.map((s, i) => `${x(i).toFixed(1)},${(H - 2 - (Math.max(-90, Math.min(-30, s.dbm)) + 90) / 60 * (H - 4)).toFixed(1)}`).join(" ");
+  const top = Math.max(5, ...ss.map(s => s.sending || 0));
+  const snd = ss.map((s, i) => `${x(i).toFixed(1)},${(H - 2 - (s.sending || 0) / top * (H - 4)).toFixed(1)}`).join(" ");
+  $("#wifiSpark").innerHTML = `<polyline points="${snd}" fill="none" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 2"/>` +
+    `<polyline points="${sig}" fill="none" stroke="var(--accent, #4aa3ff)" stroke-width="1.5"/>`;
+}
+function watchBoots(h){
+  const pb = h.boots && h.boots.previous_boot;
+  if (!pb || !pb.under_voltage || seen.bootWarned) return;
+  seen.bootWarned = true;  // once per page load: it's about the boot before this one
+  notify("bad", "Bridge lost power", `The last boot saw under-voltage and ran ${fmtUptime(pb.uptime)}. Check the power supply and USB devices.`, true);
+}
 
 
 /* ---------- laser control buttons (the Bridge re-checks every rule) ---------- */
@@ -1008,13 +1277,10 @@ document.title = {setup: "BridgeDeck", monitor: "Monitor · BridgeDeck", control
 poll();
 if (MONITOR) {
   // left open for hours: stream only while the tab is visible, so the camera can pause otherwise
-  const img = $("#monPreview");
-  const start = () => { if (document.hidden) return; img.onerror = () => setTimeout(start, 2000); img.src = "/stream?t=" + Date.now(); };
-  const stop = () => { img.onerror = null; img.removeAttribute("src"); };
-  document.addEventListener("visibilitychange", () => document.hidden ? stop() : start());
-  start();
+  addPreview($("#monPreview"), "monitor");
 } else if (!CONTROL) {
-  startPreview();
+  addPreview($("#preview"), "setup");
+  loadViewers(); setInterval(loadViewers, 5000);
   loadSw();
   loadNet();
   setInterval(() => { if (!busy) loadNet(); }, 10000);
@@ -1091,9 +1357,44 @@ async function loadHealth(){
   if (h.temp_c != null) rows.push(["CPU temp", h.temp_c + " °C"]);
   if (h.power_issues) rows.push(["Power", h.power_issues.length ? "⚠ " + h.power_issues.join(", ") : "OK"]);
   if (h.load != null) rows.push(["CPU load", h.load.toFixed(2)]);
+  const b = h.boots;
+  if (b && b.previous_boot) {
+    const pb = b.previous_boot;
+    rows.push(["Last boot", (pb.ended === "shutdown" ? "Shut down" : "Ended abruptly") + " after " + fmtUptime(pb.uptime) +
+      (pb.under_voltage ? " · ⚠ under-voltage" : "")]);
+    if (b.under_voltage_boots) rows.push(["Recent boots", `⚠ ${b.under_voltage_boots} of ${b.boots_logged} saw under-voltage`]);
+  }
+  const wf = h.wifi, wp = $("#wifiPill");
+  wp.hidden = !wf;
+  if (wf) {
+    wp.className = "pill " + ({excellent: "ok", good: "ok", fair: "warn", poor: "bad"}[wf.rating] || "");
+    $("#wifiPillText").textContent = `WiFi ${wf.dbm} dBm`;
+    wp.title = `Bridge WiFi: ${wf.rating}` + (wf.bitrate ? `, link ${Math.round(wf.bitrate)} Mbit/s` : "") +
+      (wf.sending != null ? `, sending ${wf.sending} Mbit/s` : "") + " - click for details";
+  }
+  if (wf) {
+    rows.push(["WiFi signal", `${wf.rating === "poor" ? "⚠ " : ""}${wf.dbm} dBm (${wf.rating})` +
+      (wf.bitrate ? ` · link ${Math.round(wf.bitrate)} Mbit/s` : "") + (wf.band ? ` · ${wf.band}` : "") +
+      (wf.worst_dbm < wf.dbm - 8 ? ` · dipped to ${wf.worst_dbm} in the last hour` : "")]);
+    if (wf.sending != null) rows.push(["Sending", `${wf.sending} Mbit/s` + (wf.retries ? ` · ${wf.retries} retries` : "")]);
+    loadWifi();
+  }
+  const ce = h.camera_events;
+  if (ce) {
+    rows.push(["Camera drop-outs", ce.this_boot ? `⚠ ${ce.this_boot} since boot · last: ${camEventText(ce.last)}` : "none since boot"]);
+    if (ce.up_for != null) rows.push(["Camera up for", fmtUptime(ce.up_for)]);
+  }
   $("#healthkv").innerHTML = rows.map(([a,b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("");
   watchHealth(h);
+  watchBoots(h);
+  watchCamEvents(h);
 }
+function watchCamEvents(h){
+  const ce = h.camera_events; if (!ce) return;
+  const prev = seen.camEvents; seen.camEvents = ce.this_boot;
+  if ($("#camEventsBox").open || prev == null || ce.this_boot !== prev) loadCamEvents();
+}
+$("#camEventsBox").addEventListener("toggle", loadCamEvents);
 function renderBridge(s){
   const cam = s.camera || {};
   const camTxt = {streaming:"Live", idle:"Paused (no viewers)", searching:"No camera", error:"Error", starting:"Starting"}[s.state] || s.state;
@@ -1103,7 +1404,12 @@ function renderBridge(s){
   const tags = s.state === "streaming" ? [`${cam.width}×${cam.height}`, `${s.fps || 0} fps`] : [camTxt];
   $("#monTags").innerHTML = tags.map(x => `<span class="tag">${esc(x)}</span>`).join("");
 }
-loadHealth(); setInterval(loadHealth, MONITOR ? 10000 : 30000);  // health alerts on both pages
+loadHealth(); setInterval(loadHealth, 10000);  // health alerts and the WiFi pill on every page
+$("#wifiPill").addEventListener("click", e => {
+  if (VIEW !== "setup") return;  // other pages follow the link to the setup page
+  e.preventDefault(); $("#bridgePanel").scrollIntoView({behavior: "smooth", block: "start"});
+});
+if (VIEW === "setup" && location.hash === "#bridgePanel") setTimeout(() => $("#bridgePanel").scrollIntoView({block: "start"}), 300);
 $("#laserCheck").onclick = async () => { $("#laserCheck").disabled = true; await loadLaser(true); $("#laserCheck").disabled = false; toast("Checked"); };
 loadLaser();
 // keep polling when the tab is hidden too, so alerts still arrive
@@ -1488,13 +1794,11 @@ if (CONTROL) {
     jogSend({x, y});
   });
   // camera only when asked: phones on mobile data
-  const cam = $("#cCam");
-  const camOn = () => $("#cCamOn").checked && !document.hidden;
-  const camSync = () => { $("#cCamWrap").hidden = !$("#cCamOn").checked;
-    if (camOn()) { if (!cam.src) { cam.onerror = () => setTimeout(() => { cam.removeAttribute("src"); camSync(); }, 2000); cam.src = "/stream?t=" + Date.now(); } }
-    else { cam.onerror = null; cam.removeAttribute("src"); } };
+  const camP = addPreview($("#cCam"), "control", () => $("#cCamOn").checked);
+  const camSync = () => { $("#cCamWrap").hidden = $("#cCamBar").hidden = !$("#cCamOn").checked; previewStart(camP); };
+  camSync();
   $("#cCamOn").addEventListener("change", camSync);
-  document.addEventListener("visibilitychange", () => { camSync(); if (!document.hidden) loadLaser(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) loadLaser(); });
 }
 let wakeSentinel = null;
 async function wakeLock(on){  // keep the phone's screen on during a job (secure pages only)

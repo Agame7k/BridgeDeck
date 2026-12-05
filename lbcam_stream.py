@@ -49,7 +49,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "3.7"
+VERSION = "3.10.1"
 LBCAM_HOME = os.environ.get("LBCAM_HOME", "/opt/lbcam")
 
 # ======================================================================== V4L2
@@ -2749,6 +2749,33 @@ def jobs_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "jobs")
 
 
+THROTTLE_NAMES = {0: "under-voltage now", 1: "CPU speed capped now", 2: "throttled now", 3: "hot now",
+                  16: "under-voltage since boot", 17: "speed capped since boot", 18: "throttled since boot",
+                  19: "hot since boot"}
+
+
+def throttle_issues(bits):
+    return [n for b, n in sorted(THROTTLE_NAMES.items()) if bits & (1 << b)]
+
+
+def read_throttled():
+    """`vcgencmd get_throttled` as an int, or None off a Pi."""
+    try:
+        out = subprocess.run(["vcgencmd", "get_throttled"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, timeout=3).stdout
+        return int(out.strip().split("=")[1], 16)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+
+
+def read_uptime():
+    try:
+        with open("/proc/uptime") as f:
+            return int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def pi_health():
     """CPU temperature and Raspberry Pi power/throttling flags."""
     h = {}
@@ -2757,25 +2784,145 @@ def pi_health():
             h["temp_c"] = round(int(f.read().strip()) / 1000.0, 1)
     except (OSError, ValueError):
         pass
-    try:
-        out = subprocess.run(["vcgencmd", "get_throttled"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             universal_newlines=True, timeout=3).stdout
-        bits = int(out.strip().split("=")[1], 16)
+    bits = read_throttled()
+    if bits is not None:
         h["throttled"] = bits
-        names = {0: "under-voltage now", 1: "CPU speed capped now", 2: "throttled now", 3: "hot now",
-                 16: "under-voltage since boot", 17: "speed capped since boot", 18: "throttled since boot",
-                 19: "hot since boot"}
-        h["power_issues"] = [n for b, n in names.items() if bits & (1 << b)]
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
-        pass
+        h["power_issues"] = throttle_issues(bits)
     try:
         with open("/proc/loadavg") as f:
             h["load"] = float(f.read().split()[0])
-        with open("/proc/uptime") as f:
-            h["uptime"] = int(float(f.read().split()[0]))
     except (OSError, ValueError):
         pass
+    up = read_uptime()
+    if up is not None:
+        h["uptime"] = up
     return h
+
+
+# The Pi forgets its power flags on every boot, so an under-voltage dip that resets it
+# leaves no trace. PowerLog keeps them on the SD card: each boot's flags, how long it ran
+# and whether it ended with a normal stop - so after a surprise reboot /api/health can say
+# "the last boot saw under-voltage and ended without a shutdown after 3 min".
+POWER_LOG_KEEP = 20          # boots remembered
+POWER_POLL_SECONDS = 1.0     # under-voltage just before a reset only shows for a moment
+POWER_HEARTBEAT_SECONDS = 30  # how often uptime is saved when nothing changes (SD card wear)
+
+
+def power_log_path():
+    d = os.environ.get("LBCAM_POWER_LOG")
+    if d:
+        return d
+    if os.path.isdir(LBCAM_HOME) and os.access(LBCAM_HOME, os.W_OK):
+        return os.path.join(LBCAM_HOME, "power_log.json")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "power_log.json")
+
+
+def read_boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+class PowerLog:
+    """Remembers power flags and uptime across reboots (see the comment above)."""
+
+    def __init__(self, path=None, throttled=read_throttled, uptime=read_uptime, boot_id=read_boot_id):
+        self.path = path or power_log_path()
+        self._throttled, self._uptime = throttled, uptime
+        self.lock = threading.Lock()
+        self.running = False
+        self.boots = self._load()
+        bid = boot_id() or "unknown-%d" % int(time.time())
+        cur = self.boots[-1] if self.boots and self.boots[-1].get("boot_id") == bid else None
+        if cur is None:  # a real reboot (same boot_id = only the service restarted)
+            cur = {"boot_id": bid, "uptime": 0, "flags": 0, "clean": False}
+            self.boots.append(cur)
+            del self.boots[:-POWER_LOG_KEEP]
+        else:
+            cur["clean"] = False
+            cur["restarts"] = cur.get("restarts", 0) + 1
+        self.cur = cur
+        self.last_save = 0.0
+        self.sample(force=True)
+
+    def _load(self):
+        for p in (self.path, self.path + ".tmp"):  # .tmp: power cut between write and rename
+            try:
+                with open(p) as f:
+                    boots = json.load(f).get("boots")
+                if isinstance(boots, list):
+                    return [b for b in boots if isinstance(b, dict)]
+            except (OSError, ValueError, AttributeError):
+                continue
+        return []
+
+    def _save(self):
+        try:
+            write_durable(self.path, json.dumps({"boots": self.boots}, separators=(",", ":")))
+            self.last_save = time.time()
+        except OSError as e:
+            log("power log: can't save %s (%s)" % (self.path, e))
+            self.last_save = time.time()  # don't retry every second
+
+    def sample(self, force=False):
+        """Read the flags once; save straight away when they changed, else on the heartbeat."""
+        bits, up = self._throttled(), self._uptime()
+        with self.lock:
+            changed = False
+            if bits is not None and bits | self.cur["flags"] != self.cur["flags"]:
+                self.cur["flags"] |= bits
+                changed = True
+                log("power flags:", ", ".join(throttle_issues(bits)) or "OK")
+            if up is not None:
+                self.cur["uptime"] = max(self.cur.get("uptime", 0), up)
+            if force or changed or time.time() - self.last_save >= POWER_HEARTBEAT_SECONDS:
+                self._save()
+
+    def stop(self):
+        """Normal shutdown (systemd stop / reboot): mark this boot as ended cleanly."""
+        self.running = False
+        up = self._uptime()
+        with self.lock:
+            if up is not None:
+                self.cur["uptime"] = max(self.cur.get("uptime", 0), up)
+            self.cur["clean"] = True
+            self._save()
+
+    def start(self):
+        self.running = True
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while self.running:
+            time.sleep(POWER_POLL_SECONDS)
+            try:
+                self.sample()
+            except Exception as e:  # never let this take the service down
+                log("power log:", e)
+
+    @staticmethod
+    def describe(b):
+        return {"uptime": b.get("uptime", 0),
+                "ended": "shutdown" if b.get("clean") else "power lost or crash",
+                "power_issues": throttle_issues(b.get("flags", 0)),
+                "under_voltage": bool(b.get("flags", 0) & ((1 << 0) | (1 << 16)))}
+
+    def summary(self):
+        """What /api/health shows: the previous boot and how many recent boots ended abruptly."""
+        with self.lock:
+            past = self.boots[:-1]
+            out = {"boots_logged": len(past),
+                   "unexpected_reboots": sum(1 for b in past if not b.get("clean")),
+                   "under_voltage_boots": sum(1 for b in past if b.get("flags", 0) & ((1 << 0) | (1 << 16)))}
+            if past:
+                out["previous_boot"] = self.describe(past[-1])
+            return out
+
+    def history(self):
+        with self.lock:
+            return [dict(self.describe(b), current=(b is self.cur)) for b in self.boots]
 
 
 class LivePlaceholder:
@@ -2984,6 +3131,457 @@ class LivePlaceholder:
         return b"".join(parts)
 
 
+CAMERA_EVENTS_KEEP = 100
+FPS_DIP_RATIO = 0.5      # camera delivering under half its own rate...
+FPS_DIP_SECONDS = 4.0    # ...for at least this long counts as a dip
+
+
+def camera_events_path():
+    d = os.environ.get("LBCAM_CAMERA_EVENTS")
+    if d:
+        return d
+    if os.path.isdir(LBCAM_HOME) and os.access(LBCAM_HOME, os.W_OK):
+        return os.path.join(LBCAM_HOME, "camera_events.json")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "camera_events.json")
+
+
+def cpu_temp():
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            return round(int(f.read().strip()) / 1000.0, 1)
+    except (OSError, ValueError):
+        return None
+
+
+class CameraEvents:
+    """Camera drop-outs, kept across reboots.
+
+    A drop-out is the camera leaving the streaming state on its own (unplugged, stalled,
+    corrupt frames, errors) - not settings changes or idling. Each one records how long the
+    camera had been up: if they bunch up late in long jobs, the camera is likely overheating.
+    Frame rate dips (under half the camera's own rate for a few seconds) are logged too.
+    """
+
+    def __init__(self, path=None, clock=time.time, uptime=read_uptime, temp=cpu_temp, boot_id=read_boot_id):
+        self.path = path or camera_events_path()
+        self.clock, self._uptime, self._temp = clock, uptime, temp
+        self.boot = (boot_id() or "")[:8]
+        self.lock = threading.Lock()
+        self.events = self._load()
+        self.up_since = None    # camera streaming since (not reset by settings changes)
+        self.down_since = None  # set while a drop-out lasts
+        self.dip = None         # {"since", "min"} while the frame rate is low
+
+    def _load(self):
+        for p in (self.path, self.path + ".tmp"):
+            try:
+                with open(p) as f:
+                    ev = json.load(f).get("events")
+                if isinstance(ev, list):
+                    return [e for e in ev if isinstance(e, dict)]
+            except (OSError, ValueError, AttributeError):
+                continue
+        return []
+
+    def _add(self, kind, **kw):
+        e = {"kind": kind, "time": round(self.clock()), "uptime": self._uptime(), "boot": self.boot,
+             "cpu_temp": self._temp()}
+        e.update(kw)
+        with self.lock:
+            self.events.append(e)
+            del self.events[:-CAMERA_EVENTS_KEEP]
+            try:
+                write_durable(self.path, json.dumps({"events": self.events}, separators=(",", ":")))
+            except OSError as ex:
+                log("camera events: can't save %s (%s)" % (self.path, ex))
+        log("camera event:", kind, kw)
+
+    @staticmethod
+    def kind_of(state, message):
+        m = (message or "").lower()
+        if "unplugged" in m or "no usb camera" in m or "not plugged in" in m:
+            return "unplugged"
+        if "no frames" in m:
+            return "stalled"
+        if "corrupt" in m:
+            return "corrupt"
+        return "error"
+
+    def state_change(self, old, new, message):
+        now = self.clock()
+        if new == "streaming":
+            if self.down_since is not None:
+                self._add("recovered", down_for=round(now - self.down_since, 1))
+                self.down_since = None
+            if self.up_since is None:
+                self.up_since = now
+        elif new in ("searching", "error"):
+            if self.down_since is not None:
+                return  # retries within the same drop-out
+            self.end_dip()
+            if self.up_since is None:  # never came up since boot
+                self._add("missing", message=message)
+            else:
+                self._add(self.kind_of(new, message), message=message, ran_for=round(now - self.up_since, 1))
+            self.down_since, self.up_since = now, None
+
+    def fps_sample(self, raw_fps, camera_fps):
+        """Called every couple of seconds while streaming."""
+        if not camera_fps:
+            return
+        now = self.clock()
+        if raw_fps < camera_fps * FPS_DIP_RATIO:
+            if self.dip is None:
+                self.dip = {"since": now, "min": raw_fps, "camera_fps": camera_fps}
+            else:
+                self.dip["min"] = min(self.dip["min"], raw_fps)
+        else:
+            self.end_dip()
+
+    def end_dip(self):
+        d, self.dip = self.dip, None
+        if d and self.clock() - d["since"] >= FPS_DIP_SECONDS:
+            ran = round(d["since"] - self.up_since, 1) if self.up_since is not None else None
+            self._add("slow", min_fps=round(d["min"], 1), camera_fps=d["camera_fps"],
+                      lasted=round(self.clock() - d["since"], 1), ran_for=ran)
+
+    def summary(self):
+        with self.lock:
+            this_boot = [e for e in self.events if e.get("boot") == self.boot and e["kind"] != "recovered"]
+            out = {"this_boot": len(this_boot), "logged": sum(1 for e in self.events if e["kind"] != "recovered")}
+            if this_boot:
+                out["last"] = this_boot[-1]
+            if self.up_since is not None:
+                out["up_for"] = round(self.clock() - self.up_since)
+            return out
+
+    def history(self):
+        with self.lock:
+            return list(self.events)
+
+
+class Viewers:
+    """Who is watching /stream, what each one gets, and a way to cut one off."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.items = {}
+        self.next_id = 1
+        self.blocks = {}  # ip -> until (time): disconnected from the dashboard, kept off for a while
+
+    def add(self, ip, agent, fps, who, conn=None):
+        now = self.clock()
+        with self.lock:
+            vid = self.next_id
+            self.next_id += 1
+            self.items[vid] = {"id": vid, "ip": ip, "agent": (agent or "")[:120], "who": (who or "")[:40],
+                               "fps_limit": fps, "since": now, "frames": 0, "bytes": 0,
+                               "_win": [(now, 0, 0)], "_conn": conn, "_kick": False}
+            return vid
+
+    def sent(self, vid, nbytes):
+        now = self.clock()
+        with self.lock:
+            v = self.items.get(vid)
+            if not v:
+                return
+            v["frames"] += 1
+            v["bytes"] += nbytes
+            if now - v["_win"][-1][0] >= 2.0:  # rate over the last ~10 s
+                v["_win"].append((now, v["frames"], v["bytes"]))
+                del v["_win"][:-6]
+
+    def remove(self, vid):
+        with self.lock:
+            self.items.pop(vid, None)
+
+    def kicked(self, vid):
+        with self.lock:
+            v = self.items.get(vid)
+            return v is None or v["_kick"]
+
+    def disconnect(self, vid, block_seconds=0):
+        """Cut a viewer off. With block_seconds, its device can't reconnect for that long
+        (LightBurn and the dashboard both reconnect on their own within seconds)."""
+        with self.lock:
+            v = self.items.get(vid)
+            if not v:
+                return False
+            ip = v["ip"]
+            if block_seconds:
+                self.blocks[ip] = self.clock() + block_seconds
+            victims = [x for x in self.items.values() if x is v or (block_seconds and x["ip"] == ip)]
+            for x in victims:
+                x["_kick"] = True
+            conns = [x["_conn"] for x in victims]
+        for conn in conns:
+            if conn is not None:
+                try:  # unblock a write stuck on a slow link
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        return True
+
+    def blocked(self, ip):
+        with self.lock:
+            until = self.blocks.get(ip)
+            if until is not None and until <= self.clock():
+                del self.blocks[ip]
+                until = None
+            return until
+
+    def unblock(self, ip):
+        with self.lock:
+            return self.blocks.pop(ip, None) is not None
+
+    def block_list(self):
+        now = self.clock()
+        with self.lock:
+            return [{"ip": ip, "for": round(u - now)} for ip, u in self.blocks.items() if u > now]
+
+    def list(self):
+        now = self.clock()
+        out = []
+        with self.lock:
+            for v in self.items.values():
+                t0, f0, b0 = v["_win"][0]
+                dt = max(0.5, now - t0)
+                out.append({"id": v["id"], "ip": v["ip"], "agent": v["agent"], "who": v["who"],
+                            "fps_limit": v["fps_limit"], "connected_for": round(now - v["since"]),
+                            "fps": round((v["frames"] - f0) / dt, 1),
+                            "mbps": round((v["bytes"] - b0) * 8 / dt / 1e6, 2)})
+        return sorted(out, key=lambda v: v["id"])
+
+
+WIFI_SAMPLE_SECONDS = 10
+WIFI_HISTORY = 360  # one hour
+
+
+def read_wireless(iface=None):
+    """{iface, quality (0-70), dbm} from /proc/net/wireless, or None (wired / not Linux)."""
+    try:
+        with open("/proc/net/wireless") as f:
+            lines = f.read().splitlines()[2:]
+    except OSError:
+        return None
+    for line in lines:
+        name, _, rest = line.partition(":")
+        name = name.strip()
+        if iface and name != iface:
+            continue
+        parts = rest.split()
+        try:
+            return {"iface": name, "quality": int(float(parts[1])), "dbm": int(float(parts[2])),
+                    "retries": int(parts[7])}
+        except (IndexError, ValueError):
+            return None
+    return None
+
+
+def read_bitrate(iface):
+    """Link speed in Mbit/s from `iw` (None if it isn't installed or not connected)."""
+    try:
+        out = subprocess.run(["iw", "dev", iface, "link"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    info = {}
+    for line in out.splitlines():
+        k, _, v = line.strip().partition(":")
+        v = v.strip()
+        if k == "tx bitrate":
+            try:
+                info["bitrate"] = float(v.split()[0])
+            except (IndexError, ValueError):
+                pass
+        elif k == "SSID":
+            info["ssid"] = v
+        elif k == "freq":
+            try:
+                info["band"] = "5 GHz" if float(v.split()[0]) > 4000 else "2.4 GHz"
+            except (IndexError, ValueError):
+                pass
+    return info
+
+
+def read_tx_bytes(iface):
+    try:
+        with open("/sys/class/net/%s/statistics/tx_bytes" % iface) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def signal_rating(dbm):
+    if dbm is None:
+        return None
+    if dbm >= -55:
+        return "excellent"
+    if dbm >= -67:
+        return "good"
+    if dbm >= -75:
+        return "fair"
+    return "poor"
+
+
+class WifiMonitor:
+    """Samples the Bridge's WiFi every 10 s: signal, link speed, what it sends. In memory only."""
+
+    def __init__(self, iface=None, wireless=read_wireless, bitrate=read_bitrate, tx=read_tx_bytes,
+                 clock=time.time):
+        self.iface = iface
+        self._wireless, self._bitrate, self._tx, self.clock = wireless, bitrate, tx, clock
+        self.lock = threading.Lock()
+        self.samples = []
+        self.last_tx = None
+        self.last_retries = None
+        self.info = {}
+
+    def sample(self):
+        w = self._wireless(self.iface)
+        if not w:
+            return None
+        iface = w["iface"]
+        now = self.clock()
+        s = {"t": round(now), "dbm": w["dbm"], "quality": w["quality"]}
+        b = self._bitrate(iface) or {}
+        if "bitrate" in b:
+            s["bitrate"] = b["bitrate"]
+        tx = self._tx(iface)
+        if tx is not None and self.last_tx is not None and now > self.last_tx[0]:
+            s["sending"] = round((tx - self.last_tx[1]) * 8 / (now - self.last_tx[0]) / 1e6, 2)
+        if tx is not None:
+            self.last_tx = (now, tx)
+        if self.last_retries is not None:
+            s["retries"] = max(0, w["retries"] - self.last_retries)
+        self.last_retries = w["retries"]
+        with self.lock:
+            self.info = {"iface": iface, "ssid": b.get("ssid"), "band": b.get("band")}
+            self.samples.append(s)
+            del self.samples[:-WIFI_HISTORY]
+        return s
+
+    def start(self):
+        def run():
+            while True:
+                try:
+                    self.sample()
+                except Exception as e:  # noqa: BLE001
+                    log("wifi monitor:", e)
+                time.sleep(WIFI_SAMPLE_SECONDS)
+        threading.Thread(target=run, daemon=True).start()
+
+    def summary(self):
+        with self.lock:
+            if not self.samples:
+                return None
+            s = dict(self.samples[-1])
+            hour = [x["dbm"] for x in self.samples]
+            s.update(self.info)
+            s["rating"] = signal_rating(s["dbm"])
+            s["worst_dbm"] = min(hour)
+            return s
+
+    def history(self):
+        with self.lock:
+            return {"info": dict(self.info), "interval": WIFI_SAMPLE_SECONDS, "samples": list(self.samples)}
+
+
+class FrameCap:
+    """Sends at most `fps` frames a second, whatever rate the camera itself runs at.
+
+    Many cameras only offer 30 fps; at 1280x720 that is ~35 Mbit/s of MJPEG over the
+    Bridge's WiFi.
+    """
+
+    def __init__(self, fps):
+        self.dt = 1.0 / fps if fps and fps > 0 else 0.0
+        self.due = None
+
+    def allow(self, now):
+        """Keeps a schedule of 1/fps slots rather than a minimum gap, so a 25 fps camera
+        still gives 15 (not every other frame = 12.5)."""
+        if not self.dt:
+            return True
+        if self.due is not None and now < self.due - 0.1 * self.dt:
+            return False
+        if self.due is None or now - self.due > self.dt:  # fell behind (slow camera): restart
+            self.due = now
+        self.due += self.dt
+        return True
+
+
+class CaptureStats:
+    """Running counters for the open camera (reset on every open); autotune diffs them."""
+
+    def __init__(self):
+        self.raw = self.sent = self.sent_bytes = self.bad = 0
+        self.max_gap = 0.0
+        self.last = None
+
+    def frame(self, now, sent_bytes=None):
+        self.raw += 1
+        if self.last is not None:
+            self.max_gap = max(self.max_gap, now - self.last)
+        self.last = now
+        if sent_bytes is not None:
+            self.sent += 1
+            self.sent_bytes += sent_bytes
+
+    def snap(self):
+        return {"raw": self.raw, "sent": self.sent, "bytes": self.sent_bytes, "bad": self.bad}
+
+
+# A viewer on slow WiFi can't take every frame. With the default (large, auto-growing) socket
+# buffer, frames queue in the kernel and the picture falls seconds behind the laser head.
+# A small buffer makes the write wait instead, and wait_frame then hands over the newest frame:
+# the viewer gets fewer frames, but current ones. (Linux doubles this; ~1 frame at 720p.)
+STREAM_SNDBUF = 64 * 1024
+
+SPEEDTEST_CHUNK = os.urandom(65536)  # random: nothing on the way can compress it
+TUNE_FPS = 15            # LightBurn gains nothing from more; less WiFi load and heat
+TUNE_BUDGET_MBPS = 16.0  # what the Pi's WiFi sustains to a viewer with room to spare
+TUNE_SECONDS = 5.0       # measured per resolution, after warm-up
+TUNE_WARMUP = 2.0        # auto exposure settles, first frames are often slow
+TUNE_MAX_GAP = 1.0       # a longer pause between frames looks like a freeze
+
+
+def judge_mode(r, fps, budget_mbps):
+    """Fill in ok / why for one measured resolution."""
+    if r.get("error"):
+        r["ok"], r["why"] = False, r["error"]
+        return r
+    want = min(fps, r.get("camera_fps") or fps)
+    if r["fps"] < want * 0.7:
+        r["ok"], r["why"] = False, "only %.1f fps (dim light? auto exposure slows some cameras)" % r["fps"]
+    elif r["max_gap"] > TUNE_MAX_GAP:
+        r["ok"], r["why"] = False, "stalled for %.1f s" % r["max_gap"]
+    elif r["bad"]:
+        r["ok"], r["why"] = False, "%d corrupt frames" % r["bad"]
+    elif r["mbps"] > budget_mbps:
+        r["ok"], r["why"], r["too_heavy"] = False, "%.1f Mbit/s - too much for WiFi" % r["mbps"], True
+    else:
+        r["ok"], r["why"] = True, "smooth"
+    return r
+
+
+def pick_mode(results):
+    """Sharpest resolution that passed; ties go to the higher frame rate, then less bandwidth.
+
+    If every smooth one is over the WiFi budget, the lightest of them is still better than
+    keeping a setting that is heavier still: it's picked and marked over_budget."""
+    good = [r for r in results if r.get("ok")]
+    if good:
+        return max(good, key=lambda r: (r["width"] * r["height"], round(r["fps"]), -r["mbps"]))
+    smooth = [r for r in results if r.get("too_heavy")]
+    if not smooth:
+        return None
+    best = min(smooth, key=lambda r: r["mbps"])
+    best["over_budget"] = True
+    return best
+
+
 class Camera:
     """Owns the capture device. Publishes live frames, or the placeholder when no camera is usable."""
 
@@ -3018,15 +3616,26 @@ class Camera:
         self.idle_after = float(os.environ.get("CAM_IDLE_SECONDS", "30"))
         self.last_use = time.time()
         self.wake = threading.Event()
+        self.override = None  # {"width","height","fps"} tried by autotune instead of the saved ones
+        self.stats = CaptureStats()
+        self.tune = {"running": False}
+        self.tune_lock = threading.Lock()
+        self.events = None  # CameraEvents, set by main()
 
     # ------------------------------------------------------------ state
 
     def _set(self, state, message=""):
+        old = self.state
         if state != self.state or message != self.message:
             log("state:", state, message)
             if state == "error":
                 self.last_error_time = time.time()
         self.state, self.message = state, message
+        if self.events and state != old:
+            try:
+                self.events.state_change(old, state, message)
+            except Exception as e:  # noqa: BLE001 - logging must never stop the camera
+                log("camera events:", e)
 
     def _publish(self, data, live):
         with self.cond:
@@ -3107,7 +3716,7 @@ class Camera:
     # ------------------------------------------------------------ open / close
 
     def _open(self, path, cam_id):
-        w, h, fps = self.cfg.get("width"), self.cfg.get("height"), self.cfg.get("fps")
+        w, h, fps = self._wanted()
         fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
         maps = []
         try:
@@ -3158,6 +3767,12 @@ class Camera:
         }
         return fd, maps
 
+    def _wanted(self):
+        o = self.override
+        if o:
+            return o["width"], o["height"], o["fps"]
+        return self.cfg.get("width"), self.cfg.get("height"), self.cfg.get("fps")
+
     def _apply_saved_controls(self, fd, cam_id):
         saved = self.cfg.controls_for(cam_id)
         if not saved:
@@ -3167,8 +3782,22 @@ class Camera:
             kinds = {c["id"]: c["type"] for c in list_controls(fd)}
         except OSError:
             kinds = {}
-        order = sorted(saved.items(), key=lambda kv: 0 if kinds.get(int(kv[0])) in ("menu", "bool") else 1)
-        for cid, val in order:
+        modes = [(c, v) for c, v in saved.items() if kinds.get(int(c)) in ("menu", "bool")]
+        values = [(c, v) for c, v in saved.items() if kinds.get(int(c)) not in ("menu", "bool")]
+        for cid, val in modes:
+            try:
+                set_control(fd, int(cid), val)
+            except OSError as e:
+                log("could not restore control", cid, "=", val, ":", e)
+        # a manual value that its auto switch now overrides (exposure while auto exposure is on)
+        # is refused by the camera: leave it saved for when manual mode comes back, don't set it
+        try:
+            inactive = {c["id"] for c in list_controls(fd) if c.get("inactive")}
+        except OSError:
+            inactive = set()
+        for cid, val in values:
+            if int(cid) in inactive:
+                continue
             try:
                 set_control(fd, int(cid), val)
             except OSError as e:
@@ -3250,6 +3879,9 @@ class Camera:
         """Capture until stopped. Returns True if it stopped because nobody is watching."""
         count, t0 = 0, time.time()
         bad = 0
+        cap = FrameCap(self._wanted()[2])
+        self.stats = stats = CaptureStats()
+        raw0 = 0
         while self.running and not self.reopen.is_set():
             if self.is_idle():
                 return True
@@ -3262,17 +3894,125 @@ class Camera:
             fcntl.ioctl(fd, VIDIOC_QBUF, buf)
             if len(data) < 128 or data[:2] != b"\xff\xd8":
                 bad += 1
+                stats.bad += 1
                 if bad > 50:
                     raise RuntimeError("camera is sending corrupt frames")
                 continue
             bad = 0
+            now = time.time()
+            if not cap.allow(now):  # over the fps setting: skip, saves WiFi and CPU
+                stats.frame(now)
+                continue
+            stats.frame(now, len(data))
             self._publish(data, True)
             count += 1
-            now = time.time()
             if now - t0 >= 2.0:
                 self.fps_measured = round(count / (now - t0), 1)
+                if self.events:
+                    self.events.fps_sample((stats.raw - raw0) / (now - t0), self.info.get("fps"))
+                raw0 = stats.raw
                 count, t0 = 0, now
         return False
+
+    # ------------------------------------------------------------ autotune
+
+    def start_autotune(self, fps=TUNE_FPS, budget_mbps=TUNE_BUDGET_MBPS):
+        """Try every resolution the camera offers, keep the best. Runs in the background."""
+        with self.tune_lock:
+            if self.tune.get("running"):
+                raise RuntimeError("auto-tune is already running")
+            if self.state != "streaming" and self.state != "idle":
+                raise RuntimeError("no camera to tune (%s)" % (self.message or self.state))
+            self.tune = {"running": True, "fps": fps, "budget_mbps": budget_mbps,
+                         "results": [], "step": "starting", "best": None, "error": None}
+        threading.Thread(target=self._autotune, args=(fps, budget_mbps), daemon=True).start()
+
+    def _wait_streaming(self, w, h, timeout=10.0):
+        end = time.time() + timeout
+        time.sleep(0.3)  # let the capture thread notice the reopen
+        while time.time() < end:
+            self.touch()
+            if self.state == "streaming" and not self.reopen.is_set() and self.info.get("width"):
+                return True  # if the camera picked a different size, measure what it gives
+            time.sleep(0.1)
+        return False
+
+    def measure(self, w, h, fps, warmup=TUNE_WARMUP, seconds=TUNE_SECONDS):
+        """Open the camera at w x h and count what actually comes out."""
+        self.override = {"width": w, "height": h, "fps": fps}
+        self.reopen.set()
+        r = {"width": w, "height": h}
+        if not self._wait_streaming(w, h):
+            r["error"] = self.message or "camera did not start"
+            return r
+        end = time.time() + warmup
+        while time.time() < end:
+            self.touch()
+            time.sleep(0.1)
+        st = self.stats
+        a, t0 = st.snap(), time.time()
+        st.max_gap = 0.0
+        end = t0 + seconds
+        while time.time() < end:
+            self.touch()
+            time.sleep(0.1)
+            if self.stats is not st or self.state != "streaming":
+                r["error"] = self.message or "camera stopped during the test"
+                return r
+        b, dt = st.snap(), time.time() - t0
+        sent = b["sent"] - a["sent"]
+        r.update({
+            "width": self.info.get("width", w), "height": self.info.get("height", h),
+            "camera_fps": self.info.get("fps"),
+            "raw_fps": round((b["raw"] - a["raw"]) / dt, 1),
+            "fps": round(sent / dt, 1),
+            "frame_kb": round((b["bytes"] - a["bytes"]) / sent / 1024.0, 1) if sent else 0,
+            "mbps": round((b["bytes"] - a["bytes"]) * 8 / dt / 1e6, 1),
+            "max_gap": round(st.max_gap, 2),
+            "bad": b["bad"] - a["bad"],
+        })
+        return r
+
+    def _autotune(self, fps, budget_mbps):
+        t = self.tune
+        before = self._wanted()
+        try:
+            end = time.time() + 10
+            while self.state != "streaming" and time.time() < end:  # wake it if paused
+                self.touch()
+                time.sleep(0.1)
+            modes = self.modes()
+            sizes = []
+            for m in modes:
+                if (m["width"], m["height"]) not in sizes:
+                    sizes.append((m["width"], m["height"]))
+            if not sizes:
+                raise RuntimeError("the camera did not list any MJPEG resolutions")
+            for i, (w, h) in enumerate(sizes):
+                if not self.running:
+                    return
+                t["step"] = "testing %dx%d (%d of %d)" % (w, h, i + 1, len(sizes))
+                r = judge_mode(self.measure(w, h, fps), fps, budget_mbps)
+                log("autotune:", r)
+                t["results"].append(r)
+            best = pick_mode(t["results"])
+            if best is None:
+                raise RuntimeError("no resolution ran smoothly - kept the old settings. "
+                                   "Check the camera's cable and power, or the light level")
+            t["best"] = best
+            self.cfg.update(width=best["width"], height=best["height"], fps=fps)
+            t["step"] = "done"
+            log("autotune picked %dx%d at %d fps" % (best["width"], best["height"], fps))
+        except Exception as e:  # noqa: BLE001 - report it, keep the old settings
+            t["error"] = str(e)
+            t["step"] = "failed"
+            log("autotune failed:", e)
+        finally:
+            self.override = None
+            if not t.get("best"):
+                self.cfg.update(width=before[0], height=before[1], fps=before[2])
+            self.reopen.set()
+            t["running"] = False
 
     # ------------------------------------------------------------ controls
 
@@ -3370,7 +4110,9 @@ def host_allowed(host_header, extra=None):
     return h in allowed or h.endswith(".local")
 
 
-def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None, jobs=None):
+def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None, jobs=None, power=None,
+                 wifi=None, viewers=None):
+    viewers = viewers or Viewers()
     health_cache = {"t": 0.0, "v": {}}
 
     class Handler(BaseHTTPRequestHandler):
@@ -3436,10 +4178,18 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
             p = u.path.rstrip("/") or "/"
             if p in ("/", "/index.html", "/monitor", "/control"):  # one page, three views
                 return self._send(200, "text/html; charset=utf-8", dashboard, head)
+            if p in ("/stream", "/stream.mjpg", "/video", "/mjpeg", "/snapshot", "/snapshot.jpg", "/image.jpg", "/jpg") \
+                    and viewers.blocked(self.client_address[0]):
+                return self._json({"error": "camera disconnected for this device from the dashboard"}, 403)
             if p in ("/stream", "/stream.mjpg", "/video", "/mjpeg"):
                 if head:
                     return self._send(200, "multipart/x-mixed-replace; boundary=" + BOUNDARY, b"", True)
-                return self._stream()
+                qs = parse_qs(u.query)
+                try:
+                    fps = float((qs.get("fps") or ["0"])[0])
+                except ValueError:
+                    fps = 0.0
+                return self._stream(max(0.0, min(fps, 60.0)), (qs.get("who") or [""])[0])
             if p in ("/snapshot", "/snapshot.jpg", "/image.jpg", "/jpg"):
                 if head:  # URL checks (LightBurn) shouldn't wake the camera or ever fail
                     return self._send(200, "image/jpeg", b"", True)
@@ -3451,6 +4201,26 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
                 return self._json(self._status())
             if p == "/api/state":
                 return self._json(self._state())
+            if p == "/api/autotune":
+                return self._json(cam.tune)
+            if p == "/api/speedtest":  # auto-tune times this download to size the WiFi budget
+                try:
+                    mb = min(8, max(1, int((parse_qs(u.query).get("mb") or ["2"])[0])))
+                except ValueError:
+                    mb = 2
+                chunks = mb * 16  # 64 KiB each
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(chunks * len(SPEEDTEST_CHUNK)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if not head:
+                    try:
+                        for _ in range(chunks):
+                            self.wfile.write(SPEEDTEST_CHUNK)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                return
             if p == "/api/cameras":
                 return self._json(cameras_cached())
             if p == "/api/modes":
@@ -3494,8 +4264,24 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
                 return self._send(200, "application/octet-stream", data, head)
             if p == "/api/health":
                 if time.time() - health_cache["t"] > 5:
-                    health_cache["v"], health_cache["t"] = pi_health(), time.time()
+                    h = pi_health()
+                    if power:
+                        h["boots"] = power.summary()
+                    if cam.events:
+                        h["camera_events"] = cam.events.summary()
+                    if wifi:
+                        h["wifi"] = wifi.summary()
+                    health_cache["v"], health_cache["t"] = h, time.time()
                 return self._json(health_cache["v"])
+            if p == "/api/wifi":
+                return self._json(wifi.history() if wifi else {"samples": []})
+            if p == "/api/viewers":
+                return self._json({"viewers": viewers.list(), "blocked": viewers.block_list(),
+                                   "you": self.client_address[0]})
+            if p == "/api/camera/events":
+                return self._json({"events": cam.events.history() if cam.events else []})
+            if p == "/api/power":
+                return self._json({"boots": power.history() if power else []})
             if p == "/api/logs":
                 try:
                     n = int((parse_qs(u.query).get("n") or ["300"])[0])
@@ -3589,7 +4375,26 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
                 if p == "/api/update/rollback":
                     v = updater.rollback(body.get("password"))
                     return self._json({"ok": True, "version": v, "restarting": True})
+                if p == "/api/viewers/disconnect":
+                    minutes = float(body.get("block_minutes", 10))
+                    if not (0 <= minutes <= 24 * 60):
+                        raise ValueError("block_minutes 0-1440")
+                    if not viewers.disconnect(int(body["id"]), minutes * 60):
+                        return self._json({"error": "no such viewer"}, 404)
+                    return self._json({"ok": True})
+                if p == "/api/viewers/allow":
+                    viewers.unblock(str(body["ip"]))
+                    return self._json({"ok": True})
+                if p == "/api/autotune":
+                    fps = int(body.get("fps", TUNE_FPS))
+                    budget = float(body.get("budget_mbps", TUNE_BUDGET_MBPS))
+                    if not (1 <= fps <= 60) or not (1 <= budget <= 200):
+                        raise ValueError("fps 1-60, budget_mbps 1-200")
+                    cam.start_autotune(fps, budget)
+                    return self._json({"ok": True, "tune": cam.tune})
                 if p == "/api/config":
+                    if cam.tune.get("running"):
+                        raise RuntimeError("auto-tune is running - wait for it to finish")
                     upd = {}
                     if "device" in body:
                         upd["device"] = str(body["device"]) or "auto"
@@ -3676,28 +4481,45 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
             })
             return s
 
-        def _stream(self):
+        def _stream(self, fps=0.0, who=""):
+            """MJPEG to one viewer. fps > 0 sends at most that many frames a second (?fps=5),
+            e.g. a dashboard preview that shouldn't take WiFi from LightBurn."""
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=" + BOUNDARY)
             self.send_header("Cache-Control", "no-cache, no-store, private")
             self.send_header("Pragma", "no-cache")
             self.end_headers()
+            try:  # see STREAM_SNDBUF
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, STREAM_SNDBUF)
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             cam.client(+1)
-            log("client connected", self.client_address[0])
+            vid = viewers.add(self.client_address[0], self.headers.get("User-Agent"), fps or None, who,
+                              self.connection)
+            log("client connected", self.client_address[0], ("(%s fps)" % fps) if fps else "")
+            cap = FrameCap(fps) if fps else None
             last = 0
             try:
-                while True:
-                    fid, frame = cam.wait_frame(last)
+                while not viewers.kicked(vid):
+                    fid, frame = cam.wait_frame(last, 2.0)
                     if frame is None or fid == last:
                         continue
                     last = fid
+                    if cap and not cap.allow(time.time()):
+                        continue
                     self.wfile.write(
                         b"--" + BOUNDARY.encode() + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
                         + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
                     self.wfile.flush()
+                    viewers.sent(vid, len(frame))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
+                if viewers.kicked(vid):
+                    log("client disconnected from the dashboard", self.client_address[0])
+                    self.close_connection = True
+                viewers.remove(vid)
                 cam.client(-1)
                 log("client left", self.client_address[0])
 
@@ -3747,6 +4569,7 @@ def main():
     dashboard = read_asset("dashboard.html", b"<h1>lbcam</h1><p>dashboard.html missing</p><img src='/stream'>")
 
     cam = Camera(cfg, placeholder)
+    cam.events = CameraEvents()
     updater = Updater(cfg)
     net = Network()
     laser = Laser(iface=os.environ.get("LBCAM_LASER_IFACE", "eth0"))
@@ -3758,12 +4581,16 @@ def main():
     except OSError as e:
         log("job capture off: can't use %s (%s)" % (jobs_dir(), e))
     ruida.start()
+    power = PowerLog()
+    power.start()
+    wifi = WifiMonitor()
+    wifi.start()
     threading.Thread(target=cam.run, daemon=True).start()
 
     srv = None
     for attempt in range(30):
         try:
-            srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(cam, cfg, dashboard, updater, net, laser, ruida, jobs))
+            srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(cam, cfg, dashboard, updater, net, laser, ruida, jobs, power, wifi))
             break
         except OSError as e:
             log("port %d unavailable (%s), retrying..." % (port, e))
@@ -3784,6 +4611,7 @@ def main():
         pass
     cam.running = False
     cfg.flush()
+    power.stop()
     return 0
 
 
