@@ -11,7 +11,7 @@ Everything the web pages do goes through this JSON API on port 8080, so it can b
 | `GET /api/cameras` | detected cameras |
 | `GET /api/modes?device=<id>` | MJPEG resolutions + frame rates |
 | `GET /api/controls` | image controls with ranges and current values |
-| `POST /api/config` | `{"device","width","height","fps"}`: saves and restarts the camera |
+| `POST /api/config` | `{"device","width","height","fps"}`: saves and restarts the camera. Also `flip_x`, `flip_y`, `timelapse` (true/false), `timelapse_keep` (1–100) and `timelapse_days` (0–3650, 0 = never), which don't restart it |
 | `POST /api/control` | `{"id","value"}` |
 | `POST /api/controls/reset` | camera defaults, clears saved values |
 | `POST /api/restart` | reopen the camera |
@@ -40,6 +40,11 @@ Everything the web pages do goes through this JSON API on port 8080, so it can b
 | `POST /api/viewers/allow` | `{"ip"}`: lift a block |
 | `GET /api/wifi` | the last hour of WiFi samples every 10 s: `dbm`, `quality`, `bitrate` (link, Mbit/s), `sending` (Mbit/s out), `retries`. `/api/health` has the latest under `wifi` with a `rating` |
 | `GET /api/camera/events` | the last 100 camera drop-outs, oldest first: `kind` (`unplugged`, `stalled`, `corrupt`, `error`, `missing` at start, `slow` frame rate, `recovered`), `time`, `uptime`, `ran_for` (seconds the camera had been up), `down_for`, `min_fps`, `cpu_temp`. `/api/health` has a summary under `camera_events` |
+| `GET /api/timelapses` | `enabled`, auto-delete settings `keep` and `days`, `bytes` used of `max_bytes`, SD card `free`, the recording in progress (`frames`, `planned`, `plan`) and saved timelapses, newest first: `id`, `started`, `seconds`, `job`, `frames`, `bytes`, `planned` |
+| `GET /api/timelapses/<id>.json` | one timelapse: every frame's `f` (file), `t` (seconds into the job), `x`, `y` (mm), `p` (% done), `kind` (`edge` turnaround, `path` for cuts, or `slow` / `timed` when there was no plan), plus `plan`, `planned`, `no_frame` and the position read stats |
+| `GET /api/timelapses/<id>.avi?fps=15` | the timelapse as an MJPEG AVI video |
+| `GET /api/timelapses/<id>/f00001.jpg` | one frame |
+| `POST /api/timelapses/delete` | `{"id"}` |
 | `GET /api/power` | the last 20 boots, oldest first: `uptime`, `ended` (`shutdown` or `power lost or crash`), `power_issues`, `under_voltage`, `current` |
 | `POST /api/laser/scan` | `{"start": "0x200", "count": 256}`. Diagnostic: reads a range of controller memory (idle only, read-only, at most 512 addresses; stops early if the laser gets busy) |
 | `POST /api/laser/home` | LightBurn's Home, byte for byte (laser off, head to 0, 0; idle only) |

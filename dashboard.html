@@ -374,6 +374,32 @@ a.button{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid var(--
         <div class="hint">Copied from what LightBurn sends to the laser through the Bridge: nothing is sent to the laser to get it. Jobs started from files stored on the laser's panel can't be shown unless they were sent while the Bridge was watching.</div>
       </div>
     </div>
+
+    <div class="panel" style="margin-top:16px" id="tlPanel">
+      <h2>Timelapse</h2>
+      <div class="body">
+        <label class="switch"><input type="checkbox" id="tlOn"> Record a timelapse of every job</label>
+        <div class="actions" style="align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="hint">Auto-delete: keep the last</span>
+          <select id="tlKeep" style="width:auto"><option>3</option><option>5</option><option>10</option><option>20</option><option>50</option></select>
+          <span class="hint">and delete after</span>
+          <select id="tlDays" style="width:auto"><option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="0">never</option></select>
+        </div>
+        <div class="hint" id="tlSpace"></div>
+        <div class="hint">Frames are planned from the job file before it runs: for an engraving, about 200 of the turnarounds at the job's left edge, spread evenly down the job, so the head is in the same spot in every frame and the video moves steadily down the work. Cuts get frames spread along the path, from the moments the head is stillest. Old ones are deleted automatically (below).</div>
+        <div class="hint" id="tlRec"></div>
+        <div id="tlPlayer" hidden>
+          <div class="preview" style="margin-top:8px"><img id="tlImg" alt="Timelapse frame"></div>
+          <div class="actions" style="align-items:center">
+            <button id="tlPlay">▶ Play</button>
+            <input type="range" id="tlScrub" min="0" value="0" style="flex:1">
+            <select id="tlFps" style="width:auto"><option value="5">5 fps</option><option value="10">10 fps</option><option value="15" selected>15 fps</option><option value="30">30 fps</option></select>
+          </div>
+          <div class="hint" id="tlInfo"></div>
+        </div>
+        <ul class="viewers hint" id="tlList" style="padding-left:18px"></ul>
+      </div>
+    </div>
   </section>
 
   <aside class="side">
@@ -1212,6 +1238,76 @@ async function loadWifi(){
   $("#wifiSpark").innerHTML = `<polyline points="${snd}" fill="none" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 2"/>` +
     `<polyline points="${sig}" fill="none" stroke="var(--accent, #4aa3ff)" stroke-width="1.5"/>`;
 }
+/* ---------- timelapse ---------- */
+const TL = {id: null, meta: null, i: 0, timer: null, cache: []};
+function tlWhen(t){ return t > 1.6e9 ? new Date(t * 1000).toLocaleString() : "?"; }
+async function loadTimelapses(){
+  let j; try { j = await api("/api/timelapses"); } catch(e) { return; }
+  $("#tlOn").checked = j.enabled;
+  for (const [sel, v] of [["#tlKeep", j.keep], ["#tlDays", j.days]]) {
+    const el = $(sel); if (v == null || document.activeElement === el) continue;
+    if (![...el.options].some(o => o.value == String(v))) el.add(new Option(sel === "#tlDays" ? v + " days" : String(v), String(v)));
+    el.value = String(v);
+  }
+  if (j.bytes != null) $("#tlSpace").textContent = `Using ${(j.bytes / 1048576).toFixed(1)} MB of ${Math.round(j.max_bytes / 1048576)} MB` +
+      (j.free != null ? ` · SD card ${(j.free / 1073741824).toFixed(1)} GB free` : "") + " · oldest go first if the card gets full";
+  const r = j.recording;
+  $("#tlRec").textContent = r ? `● Recording now: ${r.frames}${r.planned ? " of " + r.planned + " planned" : ""} frames` +
+      (r.plan ? ` · ${r.plan}` : "") : "";
+  $("#tlList").innerHTML = (j.items || []).map(t => `<li><b>${esc(tlWhen(t.started))}</b> — ${t.frames} frames, ${fmtUptime(t.seconds)} job` +
+      `${t.job ? " · " + esc(t.job) : ""} · ${(t.bytes / 1048576).toFixed(1)} MB` +
+      `<button data-tlplay="${t.id}">Play</button><a class="button" style="margin-left:6px;padding:2px 8px;font-size:12px" href="/api/timelapses/${t.id}.avi" download>Download</a>` +
+      `<button data-tldel="${t.id}">Delete</button></li>`).join("") || "<li>No timelapses yet. Run a job.</li>";
+}
+function tlShow(i){
+  const m = TL.meta; if (!m) return;
+  TL.i = Math.max(0, Math.min(m.frames.length - 1, i));
+  const f = m.frames[TL.i];
+  $("#tlImg").src = `/api/timelapses/${TL.id}/${f.f}`;
+  $("#tlScrub").value = TL.i;
+  $("#tlInfo").textContent = `Frame ${TL.i + 1} of ${m.frames.length} · ${fmtUptime(Math.round(f.t))} into the job · head at X ${f.x}, Y ${f.y} mm` +
+    (f.p != null ? ` · ${f.p}% done` : "") + (f.kind !== "edge" ? " · (not at the edge)" : "");
+  for (let k = 1; k <= 5; k++) { const n = m.frames[TL.i + k]; if (n && !TL.cache[TL.i + k]) { const im = new Image(); im.src = `/api/timelapses/${TL.id}/${n.f}`; TL.cache[TL.i + k] = im; } }  // smooth playback
+}
+function tlStop(){ clearInterval(TL.timer); TL.timer = null; $("#tlPlay").textContent = "▶ Play"; }
+function tlPlay(){
+  if (TL.timer) return tlStop();
+  if (TL.i >= TL.meta.frames.length - 1) tlShow(0);
+  $("#tlPlay").textContent = "❚❚ Pause";
+  TL.timer = setInterval(() => { if (TL.i >= TL.meta.frames.length - 1) return tlStop(); tlShow(TL.i + 1); }, 1000 / Number($("#tlFps").value));
+}
+async function tlOpen(id){
+  tlStop();
+  let m; try { m = await api(`/api/timelapses/${id}.json`); } catch(e) { return toast(e.message, true); }
+  Object.assign(TL, {id, meta: m, i: 0, cache: []});
+  $("#tlPlayer").hidden = false;
+  $("#tlScrub").max = m.frames.length - 1;
+  tlShow(0);
+  const r = m.reads || {};
+  if (r.reads) $("#tlInfo").title = `Position reads: ${r.reads}, missed ${r.misses} (${(100 * r.misses / r.reads).toFixed(1)}%), ~${r.ms} ms each, ${r.rate}/s`;
+  tlPlay();
+}
+$("#tlPlay").addEventListener("click", tlPlay);
+$("#tlScrub").addEventListener("input", e => { tlStop(); tlShow(Number(e.target.value)); });
+$("#tlFps").addEventListener("change", () => { if (TL.timer) { tlStop(); tlPlay(); } });
+$("#tlOn").addEventListener("change", async e => {
+  try { await api("/api/config", {timelapse: e.target.checked}); toast(e.target.checked ? "Timelapse on" : "Timelapse off"); }
+  catch(err) { toast(err.message, true); e.target.checked = !e.target.checked; }
+});
+for (const [sel, key] of [["#tlKeep", "timelapse_keep"], ["#tlDays", "timelapse_days"]]) {
+  $(sel).addEventListener("change", async e => {
+    try { await api("/api/config", {[key]: Number(e.target.value)}); toast("Auto-delete updated"); setTimeout(loadTimelapses, 800); }
+    catch(err) { toast(err.message, true); loadTimelapses(); }
+  });
+}
+$("#tlList").addEventListener("click", async e => {
+  const pl = e.target.closest("button[data-tlplay]"), del = e.target.closest("button[data-tldel]");
+  if (pl) tlOpen(pl.dataset.tlplay);
+  if (del && confirm("Delete this timelapse?")) {
+    try { await api("/api/timelapses/delete", {id: del.dataset.tldel}); if (TL.id === del.dataset.tldel) { tlStop(); $("#tlPlayer").hidden = true; } loadTimelapses(); }
+    catch(err) { toast(err.message, true); }
+  }
+});
 function watchBoots(h){
   const pb = h.boots && h.boots.previous_boot;
   if (!pb || !pb.under_voltage || seen.bootWarned) return;
@@ -1278,6 +1374,7 @@ poll();
 if (MONITOR) {
   // left open for hours: stream only while the tab is visible, so the camera can pause otherwise
   addPreview($("#monPreview"), "monitor");
+  loadTimelapses(); setInterval(() => { if (!document.hidden) loadTimelapses(); }, 10000);
 } else if (!CONTROL) {
   addPreview($("#preview"), "setup");
   loadViewers(); setInterval(loadViewers, 5000);

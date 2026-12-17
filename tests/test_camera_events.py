@@ -63,16 +63,38 @@ class CameraEventsTest(unittest.TestCase):
 
     def test_fps_dip_logged_once_when_long_enough(self):
         self.ev.state_change("starting", "streaming", "")
-        for raw in (30, 12, 9, 11, 10, 30):
+        self.clock.t += 10
+        for raw in (30, 6, 4, 5, 3, 30):
             self.ev.fps_sample(raw, 30.0)
             self.clock.t += 2
         slow = [e for e in self.ev.history() if e["kind"] == "slow"]
         self.assertEqual(len(slow), 1)
-        self.assertEqual((slow[0]["min_fps"], slow[0]["lasted"]), (9, 8))
+        self.assertEqual((slow[0]["min_fps"], slow[0]["lasted"]), (3, 8))
+
+    def test_dim_light_third_rate_ignored(self):
+        self.ev.state_change("starting", "streaming", "")
+        self.clock.t += 10
+        for raw in (30, 10, 10, 10, 10, 10, 10, 30):  # auto exposure at 100 ms in the enclosure
+            self.ev.fps_sample(raw, 30.0)
+            self.clock.t += 2
+        self.assertEqual(self.kinds(), [])
+
+    def test_idle_ends_a_dip_and_startup_ignored(self):
+        self.ev.state_change("starting", "streaming", "")
+        self.ev.fps_sample(0, 30.0)  # first seconds after opening
+        self.clock.t += 2
+        self.ev.state_change("streaming", "idle", "")
+        self.clock.t += 1500  # nobody watching
+        self.ev.state_change("idle", "starting", "")
+        self.ev.state_change("starting", "streaming", "")
+        self.clock.t += 6
+        self.ev.fps_sample(30, 30.0)
+        self.assertEqual(self.kinds(), [])
 
     def test_short_dip_and_dim_light_ignored(self):
         self.ev.state_change("starting", "streaming", "")
-        for raw in (10, 30, 20, 18, 20):  # one 2 s blip; 18-20 of 30 is just auto exposure
+        self.clock.t += 10
+        for raw in (5, 30, 20, 18, 20):  # one 2 s blip; 18-20 of 30 is just auto exposure
             self.ev.fps_sample(raw, 30.0)
             self.clock.t += 2
         self.assertEqual(self.kinds(), [])

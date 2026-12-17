@@ -71,6 +71,10 @@ flowchart LR
 - **Alerts** for job started / finished / stopped at N%, laser or camera disconnected, Bridge
   hot or under-voltage, and *laser isn't firing* (usually a water or door alarm).
 - Bridge health: CPU temperature, throttling, load.
+- **Job timelapse**, recorded automatically: frames planned from the job file so an engraving's
+  head sits at the same left edge in every frame and only the work moves. Play it on the page or
+  download it as a video; old ones are deleted automatically (how many and how long to keep are
+  settings).
 
 ### 🎮 Control page — your phone as a pendant
 - Jog pad with diagonals, step sizes and speed like LightBurn's Move window, **Move to X/Y**,

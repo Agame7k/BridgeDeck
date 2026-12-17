@@ -3,6 +3,35 @@
 Versions are the `VERSION` in `lbcam_stream.py` and the name of the update file
 (`lbcam-update-<version>.tar.gz`). Newest first.
 
+## 3.12 (2026-12-05)
+
+- **Timelapse auto-delete settings** on the Monitor page: keep the last N (default 10) and
+  delete after N days (default 30, or never). Checked after every job, at start and every 6
+  hours. If the SD card gets short of space (under 200 MB free), the oldest timelapses are
+  deleted to make room instead of the next job not being recorded. Shows the space used and
+  free. Settings `timelapse_keep` and `timelapse_days` in `POST /api/config`.
+- **Timelapses of cuts**: instead of only the sharp corners (a curvy design had 14), frames are
+  spread evenly along the whole path - about 200 - by distance the head has travelled, each from
+  the stillest moment in its stretch so it is the least blurred. Works whatever the job's origin.
+- Camera drop-out log: a frame rate held at a third of the camera's rate (auto exposure in a
+  dim enclosure) is no longer logged as a dip, the first seconds after the camera starts are
+  ignored, and a dip no longer runs on through time the camera spent idle.
+
+## 3.11 (2026-12-04)
+
+- **Job timelapse**: every job is recorded as a timelapse automatically (switch it off on the
+  Monitor page). Frames are planned from the job file LightBurn sent: for an engraving, about
+  200 of the left-edge turnarounds spread evenly down the job, so the head is in the same
+  place in every frame and only the picture moves down; for cuts, corners spread along the
+  path. During the job the Bridge reads the head position from the controller about 15 times
+  a second and takes the camera frame from the moment the head turned at the edge (worked out
+  from the change of direction, as the head is there for only a few milliseconds). Jobs it
+  can't plan (unknown origin) fall back to frames at the left edge it sees, or every few
+  seconds. Play, scrub and download as video (AVI) on the Monitor page; the last 10 are kept
+  (300 MB at most). `GET /api/timelapses`.
+- The controller is polled quickly as soon as LightBurn starts sending a job, so its start isn't
+  missed.
+
 ## 3.10.1 (2026-12-04)
 
 - WiFi indicator in the top bar on every page (green good, amber fair, red poor), showing the

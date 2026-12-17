@@ -23,6 +23,7 @@ Environment variables give the defaults: CAM_DEVICE, CAM_WIDTH, CAM_HEIGHT, CAM_
 """
 
 import base64
+import collections
 import ctypes
 import errno
 import fcntl
@@ -34,6 +35,7 @@ import json
 import math
 import mmap
 import os
+import queue
 import re
 import secrets
 import select
@@ -49,7 +51,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "3.10.1"
+VERSION = "3.12"
 LBCAM_HOME = os.environ.get("LBCAM_HOME", "/opt/lbcam")
 
 # ======================================================================== V4L2
@@ -233,8 +235,6 @@ VIDIOC_ENUM_FRAMEINTERVALS = _IOWR("V", 75, v4l2_frmivalenum)
 
 # ======================================================================== helpers
 
-
-import collections
 
 LOG_LINES = collections.deque(maxlen=400)  # recent log for the dashboard
 
@@ -519,6 +519,9 @@ class Config:
             "update_auth": None,  # {"salt": hex, "hash": hex} - password for software updates
             "flip_x": False,  # the machine's X runs right-to-left: mirror drawings, swap jog arrows
             "flip_y": False,  # the machine's Y runs bottom-to-top
+            "timelapse": True,  # record a timelapse of every job
+            "timelapse_keep": TL_KEEP,  # how many timelapses to keep
+            "timelapse_days": TL_DAYS,  # delete timelapses older than this (0 = never)
         }
         self.load_error = None
         self.save_error = None
@@ -539,7 +542,7 @@ class Config:
                     self.load_error = "could not read %s: %s (using defaults)" % (path, e)
                 continue
             for k in ("device", "width", "height", "fps", "controls", "update_auth",
-                      "flip_x", "flip_y"):
+                      "flip_x", "flip_y", "timelapse", "timelapse_keep", "timelapse_days"):
                 if k in saved:
                     self.data[k] = saved[k]
             if src != path:
@@ -594,6 +597,9 @@ class Config:
             d = {k: self.data[k] for k in ("device", "width", "height", "fps")}
             d["flip_x"] = bool(self.data.get("flip_x"))
             d["flip_y"] = bool(self.data.get("flip_y"))
+            d["timelapse"] = bool(self.data.get("timelapse", True))
+            d["timelapse_keep"] = int(self.data.get("timelapse_keep", TL_KEEP))
+            d["timelapse_days"] = int(self.data.get("timelapse_days", TL_DAYS))
         d["path"] = self.path
         d["load_error"] = self.load_error
         d["save_error"] = self.save_error
@@ -1276,6 +1282,8 @@ MEM = {  # address -> key (addresses are 14-bit: byte pair hi*128+lo)
     # 700000 / 500000 on a 700 x 500 mm machine. Jog and Move to never leave 0..travel.
     0x0026: "bed_x", 0x0036: "bed_y",
 }
+POS_RATE = 15.0     # X/Y reads a second during a job while the timelapse listens
+POS_RATE_MIN = 4.0
 MEM_FAST = (0x0200, 0x0221, 0x0231, 0x0241, 0x0251, 0x0320, 0x0321, 0x0203, 0x0208, 0x0211)
 MEM_SLOW = (0x0201, 0x0202, 0x0205, 0x02FE, 0x0224, 0x0234, 0x0229, 0x0239, 0x0026, 0x0036)
 # Status bits as seen on an RDC6442G: bit 0 = busy (job or manual move); during a job bit 9
@@ -1600,6 +1608,39 @@ def ruida_job_geometry(data):
             "placement": placement if placement != "absolute" or absolute else None}
 
 
+def ruida_job_path(data):
+    """The head's path through a job in order: [(x, y, cut)] in µm, cut=True when the laser
+    fires on the way to that point. Same decoding as ruida_job_geometry."""
+    x = y = 0
+    path = []
+    for m in _RUIDA_TOKEN.finditer(data):
+        t = m.group()
+        c, p = t[0], t[1:]
+        nx, cut = None, False
+        if c == 0x88 and len(p) >= 10:
+            nx, ny = job_coord(p[:5]), job_coord(p[5:10])
+        elif c == 0x89 and len(p) >= 4:
+            nx, ny = x + _rel14(p), y + _rel14(p[2:])
+        elif c == 0x8A and len(p) >= 2:
+            nx, ny = x + _rel14(p), y
+        elif c == 0x8B and len(p) >= 2:
+            nx, ny = x, y + _rel14(p)
+        elif c == 0xA8 and len(p) >= 10:
+            nx, ny, cut = job_coord(p[:5]), job_coord(p[5:10]), True
+        elif c == 0xA9 and len(p) >= 4:
+            nx, ny, cut = x + _rel14(p), y + _rel14(p[2:]), True
+        elif c == 0xAA and len(p) >= 2:
+            nx, ny, cut = x + _rel14(p), y, True
+        elif c == 0xAB and len(p) >= 2:
+            nx, ny, cut = x, y + _rel14(p), True
+        if nx is not None:
+            if not path:
+                path.append((x, y, False))
+            path.append((nx, ny, cut))
+            x, y = nx, ny
+    return path
+
+
 def convex_hull(points):
     """Monotone chain; counter-clockwise, first point not repeated."""
     pts = sorted(set(points))
@@ -1731,6 +1772,11 @@ class Ruida:
         self.jog_target = None  # last jog's target (µm), so quick taps add up
         self.updated = None
         self.ns = None
+        # While a job runs and someone listens (the timelapse), X/Y are read many times a second
+        # between the normal status polls. The rate halves by itself if replies start going missing.
+        self.on_position = None  # (t, x_um, y_um) -> None
+        self.pos_rate = POS_RATE
+        self.pos_stats = {"reads": 0, "misses": 0, "ms": 0.0, "rate": POS_RATE, "slowed": 0}
 
     def want(self):
         """The dashboard is looking: poll fast for a while."""
@@ -1791,8 +1837,41 @@ class Ruida:
                 self.wake.clear()
                 continue
             fast = time.time() < self.wanted_until or self._running()
+            if fast and link and self.on_position and self._running() and self.magic is not None:
+                self._fast_positions(transport, 2.0)
+                continue
             self.wake.wait(2 if fast else 20)
             self.wake.clear()
+
+    def _fast_positions(self, t, seconds):
+        """Read only X and Y, POS_RATE times a second, until the next status poll is due."""
+        end, st, win = time.time() + seconds, self.pos_stats, [0, 0]
+        while time.time() < end and not (self.cmd or self.motion or self.scan_job):
+            t0 = time.time()
+            x = t.read(0x0221, self.magic, timeout=0.08, tries=1)
+            y = t.read(0x0231, self.magic, timeout=0.08, tries=1) if x is not None else None
+            t1 = time.time()
+            st["reads"] += 1
+            win[0] += 1
+            if x is None or y is None:
+                st["misses"] += 1
+                win[1] += 1
+            else:
+                st["ms"] = round(0.9 * st["ms"] + 0.1 * (t1 - t0) * 1000, 2) if st["reads"] > 1 else round((t1 - t0) * 1000, 2)
+                cb = self.on_position
+                if cb:
+                    try:
+                        cb((t0 + t1) / 2, x, y)
+                    except Exception as e:  # noqa: BLE001 - never stop the poller
+                        log("position listener:", e)
+            if win[0] >= 40:  # judge every 40 reads
+                if win[1] > 4 and self.pos_rate > POS_RATE_MIN:
+                    self.pos_rate = max(POS_RATE_MIN, self.pos_rate / 2)
+                    st["slowed"] += 1
+                    log("controller missed %d of %d position reads - slowing to %.0f/s" % (win[1], win[0], self.pos_rate))
+                win[0] = win[1] = 0
+            st["rate"] = self.pos_rate
+            time.sleep(max(0.0, 1.0 / self.pos_rate - (time.time() - t0)))
 
     # ---- control commands
     def command(self, name, who="?", timeout=5.0):
@@ -2464,6 +2543,7 @@ class JobAssembler:
 
     def __init__(self, store, magic_fn, clock=time.time):
         self.store, self.magic_fn, self.clock = store, magic_fn, clock
+        self.on_start = None  # () -> None: LightBurn started sending a job
         self.lock = threading.Lock()
         self.pending = None
         self.buf, self.started, self.last = bytearray(), None, None
@@ -2512,6 +2592,11 @@ class JobAssembler:
         now = self.clock()
         if not self.buf:
             self.started = now
+            if self.on_start:
+                try:
+                    self.on_start()
+                except Exception as e:  # noqa: BLE001
+                    log("job start hook:", e)
         self.buf += d
         self.last = now
         while True:
@@ -2652,6 +2737,7 @@ class JobCapture:
         self.flows = collections.OrderedDict()
         if ruida:
             ruida.on_run_end = self._run_ended
+            self.asm.on_start = getattr(ruida, "want", None)  # a job is coming: poll fast so its start isn't missed
 
     def _run_ended(self, run):
         with self.asm.lock:
@@ -3132,8 +3218,10 @@ class LivePlaceholder:
 
 
 CAMERA_EVENTS_KEEP = 100
-FPS_DIP_RATIO = 0.5      # camera delivering under half its own rate...
+FPS_DIP_RATIO = 0.3      # camera delivering under this share of its own rate (auto exposure in
+                         # a dim enclosure holds it at a third: 10 of 30 fps is normal)...
 FPS_DIP_SECONDS = 4.0    # ...for at least this long counts as a dip
+FPS_SETTLE = 5.0         # seconds after the camera (re)starts before its frame rate counts
 
 
 def camera_events_path():
@@ -3171,6 +3259,7 @@ class CameraEvents:
         self.up_since = None    # camera streaming since (not reset by settings changes)
         self.down_since = None  # set while a drop-out lasts
         self.dip = None         # {"since", "min"} while the frame rate is low
+        self.stream_since = None  # this stretch of streaming began (idle ends it)
 
     def _load(self):
         for p in (self.path, self.path + ".tmp"):
@@ -3209,6 +3298,11 @@ class CameraEvents:
 
     def state_change(self, old, new, message):
         now = self.clock()
+        if new != "streaming":
+            self.end_dip()  # idle or reopening: a dip can't run on through it
+            self.stream_since = None
+        elif old != "streaming":
+            self.stream_since = now
         if new == "streaming":
             if self.down_since is not None:
                 self._add("recovered", down_for=round(now - self.down_since, 1))
@@ -3230,6 +3324,8 @@ class CameraEvents:
         if not camera_fps:
             return
         now = self.clock()
+        if self.stream_since is not None and now - self.stream_since < FPS_SETTLE:
+            return  # just started: exposure still settling
         if raw_fps < camera_fps * FPS_DIP_RATIO:
             if self.dip is None:
                 self.dip = {"since": now, "min": raw_fps, "camera_fps": camera_fps}
@@ -3488,6 +3584,591 @@ class WifiMonitor:
             return {"info": dict(self.info), "interval": WIFI_SAMPLE_SECONDS, "samples": list(self.samples)}
 
 
+# ------------------------------------------------------------------ timelapse
+# A camera on the laser head sees whatever is under the head, so a plain timed timelapse jumps
+# all over the bed and every frame is smeared by the head's motion. Instead, frames are taken
+# where an engraving line turns around at the job's left edge: the head is nearly still there
+# (sharp picture) and always at the same X, so the video scrolls steadily down the job.
+TL_TARGET_FRAMES = 200   # per job, spread over its progress
+TL_MAX_FRAMES = 400      # then every other frame is dropped and the spacing doubles
+TL_KEEP = 10             # timelapses kept (default; setting "timelapse_keep")
+TL_DAYS = 30             # deleted after this many days (default; setting "timelapse_days", 0 = never)
+TL_MAX_BYTES = 300 * 1024 * 1024
+TL_MIN_FREE = 200 * 1024 * 1024  # keep this much of the SD card free: old timelapses go first
+TL_TIMED_STEP = 3.0      # s between frames when the controller doesn't report progress
+TL_CAMERA_LAG = 0.08     # s from the moment a frame shows to when it is published
+TL_EDGE_TOL = 2000       # µm: a turnaround this close to the left edge counts as "at the edge"
+TL_END_AFTER = 6.0       # s without position reads: the job is over
+TL_ID_RE = re.compile(r"^\d{8}-\d{6}$")
+
+
+def timelapse_dir():
+    d = os.environ.get("LBCAM_TIMELAPSE_DIR")
+    if d:
+        return d
+    return os.path.join(jobs_dir(), "timelapse")
+
+
+def jpeg_size(data):
+    """(width, height) from a JPEG's SOF segment, or None."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        seg = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            return w, h
+        i += 2 + seg
+    return None
+
+
+def avi_mjpeg(paths, fps, size):
+    """(length, chunks) of an MJPEG .avi made of the JPEG files in `paths` - plays in VLC,
+    Windows and most editors. Built on the fly, nothing is stored."""
+    w, h = size
+    sizes = [os.path.getsize(p) for p in paths]
+    n = len(paths)
+    movi = 4 + sum(8 + s + (s & 1) for s in sizes)
+    idx = 8 + 16 * n
+    strh = struct.pack("<4s4sIHHIIIIIIiI4h", b"vids", b"MJPG", 0, 0, 0, 0, 1, int(fps), 0, n,
+                       max(sizes or [0]), -1, 0, 0, 0, w, h)
+    strf = struct.pack("<IiiHH4sIiiII", 40, w, h, 1, 24, b"MJPG", w * h * 3, 0, 0, 0, 0)
+    strl = b"LIST" + struct.pack("<I", 4 + 8 + len(strh) + 8 + len(strf)) + b"strl" + \
+        b"strh" + struct.pack("<I", len(strh)) + strh + b"strf" + struct.pack("<I", len(strf)) + strf
+    avih = struct.pack("<IIIIIIIIII4I", int(1e6 / fps), max(sizes or [0]) * int(fps), 0, 0x10, n, 0, 1,
+                       max(sizes or [0]), w, h, 0, 0, 0, 0)
+    hdrl = b"LIST" + struct.pack("<I", 4 + 8 + len(avih) + len(strl)) + b"hdrl" + \
+        b"avih" + struct.pack("<I", len(avih)) + avih + strl
+    riff = 4 + len(hdrl) + 8 + movi + idx
+    head = b"RIFF" + struct.pack("<I", riff) + b"AVI " + hdrl + b"LIST" + struct.pack("<I", movi) + b"movi"
+
+    def chunks():
+        yield head
+        for p, sz in zip(paths, sizes):
+            with open(p, "rb") as f:
+                data = f.read(sz).ljust(sz, b"\0")  # a file can't change size under us
+            yield b"00dc" + struct.pack("<I", sz) + data + (b"\0" if sz & 1 else b"")
+        out, off = [b"idx1", struct.pack("<I", 16 * n)], 4
+        for sz in sizes:
+            out.append(b"00dc" + struct.pack("<III", 0x10, off, sz))
+            off += 8 + sz + (sz & 1)
+        yield b"".join(out)
+    return 8 + riff, chunks()
+
+
+def _spread(items, n):
+    if len(items) <= n:
+        return list(items)
+    return [items[round(k * (len(items) - 1) / (n - 1))] for k in range(n)] if n > 1 else items[:1]
+
+
+def job_snapshot_plan(path, target=TL_TARGET_FRAMES):
+    """Where to take timelapse frames, worked out from the job before it runs.
+
+    Engraving (many lines turning around at the same left edge): about `target` of those
+    turnarounds, evenly down the job -> mode "edge". Anything else (cutting): points evenly
+    spaced along the path -> mode "path" (followed by distance travelled, see SnapshotPlan).
+    Returns (mode, [(x, y)] in job µm, in the order the head reaches them), or (None, [])."""
+    pts = [(x, y) for x, y, _ in path]
+    if len(pts) < 2:
+        return None, []
+    left, d = [], 0
+    for i in range(1, len(pts)):
+        dx = pts[i][0] - pts[i - 1][0]
+        if dx:
+            nd = 1 if dx > 0 else -1
+            if d < 0 < nd:
+                left.append(i - 1)
+            d = nd
+    xs = [p[0] for p in pts]
+    if left:
+        edge = min(pts[i][0] for i in left)
+        tol = max(TL_EDGE_TOL, 0.02 * (max(xs) - min(xs)))
+        at = [i for i in left if pts[i][0] - edge <= tol]
+        if len(at) >= 20:
+            return "edge", [pts[i] for i in _spread(at, target)]
+    # cutting: points evenly spaced along the whole path; frames are picked by distance travelled
+    pts = pts[1:]  # the first point is the decoder's 0,0 start, not where the head is
+    cum, total = [0.0], 0.0
+    for i in range(1, len(pts)):
+        total += math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+        cum.append(total)
+    if total < 1000:  # under 1 mm: nothing to follow
+        return None, []
+    n = int(min(target, total // 500))  # at least half a mm apart
+    out, k = [], 1
+    for j in range(1, n + 1):
+        want = total * j / (n + 1)
+        while cum[k] < want:
+            k += 1
+        f = (want - cum[k - 1]) / ((cum[k] - cum[k - 1]) or 1)
+        out.append((int(pts[k - 1][0] + f * (pts[k][0] - pts[k - 1][0])),
+                    int(pts[k - 1][1] + f * (pts[k][1] - pts[k - 1][1]))))
+    return "path", out
+
+
+class SnapshotPlan:
+    """Follows a job_snapshot_plan during the job: says when the head reaches the next point."""
+
+    WINDOW = 8          # planned points looked at ahead of the next one (some get missed)
+    REACH = 3000        # µm: how close counts as "there"
+
+    def __init__(self, mode, targets, offset=(0, 0), step=None):
+        ox, oy = offset
+        self.step = step       # path mode: µm of head travel between frames
+        self.travel = 0.0
+        self.cand = None       # path mode: (speed, t, x, y), the stillest read in this step
+        self.mode = mode
+        self.targets = [(x + ox, y + oy) for x, y in targets]
+        self.i = 0
+        self.armed = None  # (j, dist, t, x, y): best sample so far near target j
+        self.searched = 0.0
+        self.prev, self.dir, self.speed = None, 0, 0.0  # edge mode: last read, X direction, µm/s
+        self.last_turn = None  # edge mode: Y of the last left turnaround
+        # how close in Y: engraving lines are only a fraction of a mm apart
+        self.ytol = []
+        for j, (tx, ty) in enumerate(self.targets):
+            gaps = [abs(ty - self.targets[k][1]) for k in (j - 1, j + 1) if 0 <= k < len(self.targets)]
+            gaps = [g for g in gaps if g]
+            self.ytol.append(max(300, 0.6 * min(gaps)) if gaps and mode == "edge" else self.REACH)
+
+    def _match(self, x, y, lo, hi):
+        best = None
+        for j in range(lo, min(hi, len(self.targets))):
+            tx, ty = self.targets[j]
+            if abs(x - tx) <= self.REACH and abs(y - ty) <= self.ytol[j]:
+                dist = abs(x - tx) + abs(y - ty)
+                if best is None or dist < best[1]:
+                    best = (j, dist)
+        return best
+
+    def feed(self, t, x, y):
+        """Returns (t, x, y) of the moment to take a frame at, or None."""
+        if self.i >= len(self.targets):
+            return None
+        if self.mode == "edge":
+            return self._feed_edge(t, x, y)
+        if self.mode == "path":
+            return self._feed_path(t, x, y)
+        m = self._match(x, y, self.i, self.i + self.WINDOW)
+        if m is None and t - self.searched > 2.0:  # lost track: look through the rest of the plan
+            self.searched = t
+            m = self._match(x, y, self.i + self.WINDOW, len(self.targets))
+        a, out = self.armed, None
+        if m and a and m[0] == a[0]:
+            if m[1] < a[1]:
+                self.armed = (m[0], m[1], t, x, y)  # still closing in
+            return None
+        if a:  # moved away from the armed point (or on to the next): the best sample is the one
+            out = a[2:]
+            self.i = a[0] + 1
+            self.armed = None
+        if m and m[0] >= self.i:
+            self.armed = (m[0], m[1], t, x, y)
+        return out
+
+    def _feed_path(self, t, x, y):
+        """Cutting: a frame each `step` of head travel, from the stillest moment in that step
+        (a corner or a pause between shapes), as the camera moves with the head and blurs."""
+        prev, self.prev = self.prev, (t, x, y)
+        if prev is None or not self.step:
+            return None
+        d = math.hypot(x - prev[1], y - prev[2])
+        self.travel += d
+        speed = d / (t - prev[0]) if t > prev[0] else 0.0
+        c = self.cand
+        if c is None or speed <= c[0] or t - c[1] > 1.2:  # the camera keeps ~2 s of frames
+            self.cand = (speed, t, x, y)
+        if self.travel < self.step * (self.i + 1):
+            return None
+        self.i += 1
+        while self.i < len(self.targets) and self.travel >= self.step * (self.i + 1):
+            self.i += 1  # a long move between shapes: nothing to see on the way
+        out, self.cand = self.cand[1:], None
+        return out
+
+    def _feed_edge(self, t, x, y):
+        """Edge plans: the head is at the edge for only a few ms each pass, far less than the
+        time between position reads. So find each left turnaround from X changing direction
+        and work out when it was there from the known edge X and the speed."""
+        prev, self.prev = self.prev, (t, x, y)
+        if prev is None:
+            return None
+        ta, xa, ya = prev
+        dx = x - xa
+        if abs(dx) < 50:
+            return None  # still (or a Y step): direction unchanged
+        d, last = (1 if dx > 0 else -1), self.dir
+        self.dir = d
+        if dx > 0 and t - ta > 0:
+            self.speed = 0.7 * self.speed + 0.3 * dx / (t - ta) if self.speed else dx / (t - ta)
+        if not (last == -1 and d == 1):
+            return None
+        ex = self.targets[self.i][0]
+        way = (xa - ex) + (x - ex)  # distance travelled if it went right to the edge and back
+        if xa < ex - self.REACH or x < ex - self.REACH:
+            return None
+        if self.speed and way > 2.5 * self.speed * (t - ta) + self.REACH:
+            return None  # turned well right of the edge (another shape at this height)
+        f = (xa - ex) / float(way) if way > 0 else 0.5
+        f = min(1.0, max(0.0, f))
+        tt, yy = ta + f * (t - ta), y  # Y steps at the turn: this read is on the new line
+        step, self.last_turn = (yy - self.last_turn if self.last_turn is not None else 0), yy
+        m = self._match(ex, yy, self.i, self.i + self.WINDOW)
+        if m is None and tt - self.searched > 2.0:  # lost track: look through the rest of the plan
+            self.searched = tt
+            m = self._match(ex, yy, self.i + self.WINDOW, len(self.targets))
+        if m is None:
+            return None
+        ty = self.targets[m[0]][1]
+        if step and abs(step) < self.ytol[m[0]] and abs(yy - ty) > abs(step) / 2.0 + 20:
+            return None  # another pass is closer to the planned height
+        self.i = m[0] + 1
+        return (tt, ex, yy)
+
+    @property
+    def done(self):
+        return self.i >= len(self.targets)
+
+
+class Timelapse:
+    """Records a timelapse of each job from position reads (Ruida.on_position) and camera frames."""
+
+    def __init__(self, cam, cfg, path=None, progress=None, job_info=None, stats=None, clock=time.time):
+        self.cam, self.cfg = cam, cfg
+        self.path = path or timelapse_dir()
+        self._progress = progress or (lambda: None)  # -> % done or None
+        self._job_info = job_info or (lambda: None)  # -> (job id or None, left edge in µm or None)
+        self._stats = stats or (lambda: {})          # position read stats for the record
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.rec = None
+        self.writes = queue.Queue()
+        self.prune_lock = threading.Lock()
+        self._writer = None
+
+    # ---- feeding
+    def on_position(self, t, x, y):
+        if not self.cfg.get("timelapse"):
+            return
+        with self.lock:
+            rec = self.rec or self._start(t)
+            if rec is None:
+                return
+            rec["last_pos"] = t
+            if t - rec.get("touched", 0) > 1.0:
+                self.cam.touch()  # keep the camera on through the job even if nobody watches
+                rec["touched"] = t
+            if rec["plan"] is None and t - rec.get("plan_try", 0) > 5.0:
+                rec["plan_try"] = t  # the job may still have been arriving at the start
+                self._plan(rec)
+            if rec["plan"] is not None:
+                if t - rec["started"] < 0.5:
+                    return  # camera ring still filling
+                hit = rec["plan"].feed(t, x, y)
+                if hit:
+                    self._capture(rec, hit[0], hit[1], hit[2], rec["plan"].mode)
+                return
+            s = rec["samples"]
+            s.append((t, x, y))
+            del s[:-3]
+            rec["minx"] = min(rec["minx"], x)
+            rec["maxx"] = max(rec["maxx"], x)
+            if t - rec["started"] < 0.5:
+                return  # camera ring still filling
+            due = self._due(rec, t)
+            edge = rec["edge"] if rec["edge"] is not None else rec["minx"]
+            tol = max(TL_EDGE_TOL, 0.02 * (rec["maxx"] - rec["minx"]))
+            if len(s) == 3 and due >= 1:
+                (t0, x0, _), (t1, x1, y1), (t2, x2, _) = s
+                turned = x1 < x0 and x1 <= x2 and max(x0 - x1, x2 - x1) > 300  # left turnaround
+                if turned and x1 - edge <= tol:
+                    return self._capture(rec, t1, x1, y1, "edge")
+            if due >= 2.5 and len(s) >= 2 and t - rec["t_last"] >= TL_TIMED_STEP:  # nothing at the edge for a while
+                (ta, xa, ya), (tb, xb, yb) = s[-2], s[-1]
+                slow = abs(xb - xa) + abs(yb - ya) < 400  # µm between reads: nearly still
+                if slow or due >= 5:
+                    return self._capture(rec, tb, xb, yb, "slow" if slow else "timed")
+
+    def _due(self, rec, t):
+        """How many frame spacings the job has moved on since the last frame."""
+        p = self._progress()
+        if p is not None:
+            if rec["p_last"] is None:
+                rec["p_last"] = p
+            return (p - rec["p_last"]) / (100.0 / TL_TARGET_FRAMES * rec["step_mul"]) + \
+                (1 if not rec["frames"] else 0)
+        return (t - rec["t_last"]) / (TL_TIMED_STEP * rec["step_mul"]) if rec["frames"] else 1
+
+    # ---- recording
+    def _start(self, t):
+        try:
+            os.makedirs(self.path, exist_ok=True)
+            if self._free() < TL_MIN_FREE:
+                self.prune()  # make room from old timelapses first
+            if self._free() < TL_MIN_FREE:
+                if not getattr(self, "_full_logged", False):
+                    log("timelapse: SD card nearly full - not recording")
+                    self._full_logged = True
+                return None
+        except OSError as e:
+            log("timelapse: can't use %s (%s)" % (self.path, e))
+            return None
+        rid = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
+        d = os.path.join(self.path, rid)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            log("timelapse:", e)
+            return None
+        self.cam.ring = collections.deque(maxlen=60)  # ~2 s of every camera frame
+        self.cam.touch()
+        self.rec = {"id": rid, "dir": d, "started": t, "wall": round(self.clock()), "job": None, "edge": None,
+                    "frames": [], "samples": [], "minx": float("inf"), "maxx": float("-inf"),
+                    "p_last": None, "t_last": t, "step_mul": 1, "last_pos": t, "size": None,
+                    "plan": None, "plan_try": t, "plan_note": None}
+        self._plan(self.rec)
+        log("timelapse: recording", rid, "- " + (self.rec["plan_note"] or ""))
+        if self._writer is None:
+            self._writer = threading.Thread(target=self._write_loop, daemon=True)
+            self._writer.start()
+            threading.Thread(target=self._watch, daemon=True).start()
+        return self.rec
+
+    def _plan(self, rec):
+        """Work out the frames from the job file, if the job and where it sits on the bed are known."""
+        try:
+            info = self._job_info() or {}
+        except Exception as e:  # noqa: BLE001
+            log("timelapse: job info:", e)
+            info = {}
+        rec["job"] = info.get("job") or rec["job"]
+        data, placement, ref = info.get("data"), info.get("placement"), info.get("ref")
+        if info.get("job") == "live":
+            rec["plan_note"] = "job still arriving, following the head for now"
+            return
+        if not data:
+            rec["plan_note"] = "job file not captured: following the head"
+            return
+        rec["plan_try"] = float("inf")
+        path = ruida_job_path(data)
+        mode, targets = job_snapshot_plan(path)
+        if not targets:
+            rec["plan_note"] = "nothing to plan in the job file: following the head"
+            return
+        if placement == "absolute":
+            offset = (0, 0)
+        elif placement == "current" and ref:
+            offset = tuple(ref)
+        elif mode == "path":
+            offset = (0, 0)  # only distances matter
+        else:
+            rec["plan_note"] = "job's position on the bed unknown (%s): following the head" % (placement or "?")
+            return
+        step = None
+        if mode == "path":
+            step = sum(math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1])
+                       for i in range(2, len(path))) / (len(targets) + 1)  # path[0] is the 0,0 start
+        rec["plan"] = SnapshotPlan(mode, targets, offset, step)
+        if mode == "edge":
+            rec["edge"] = targets[0][0] + offset[0]
+        rec["plan_note"] = "planned %d frames from the job file (%s)" % (len(targets), mode)
+        log("timelapse:", rec["plan_note"])
+
+    def _capture(self, rec, t, x, y, kind):
+        data = self.cam.frame_at(t + TL_CAMERA_LAG)
+        if data is None:
+            rec["no_frame"] = rec.get("no_frame", 0) + 1  # camera had nothing then (restarting?)
+            return
+        rec["n"] = rec.get("n", 0) + 1  # never reused, even after thinning
+        name = "f%05d.jpg" % rec["n"]
+        rec["frames"].append({"f": name, "t": round(t - rec["started"], 2), "x": round(x / 1000.0, 1),
+                              "y": round(y / 1000.0, 1), "p": self._progress(), "kind": kind})
+        rec["t_last"] = t
+        p = self._progress()
+        if p is not None:
+            rec["p_last"] = p
+        if rec["size"] is None:
+            rec["size"] = jpeg_size(data)
+        self.writes.put((os.path.join(rec["dir"], name), data))
+        if len(rec["frames"]) >= TL_MAX_FRAMES:  # long job: keep every other frame, space them wider
+            drop, keep = rec["frames"][1::2], rec["frames"][0::2]
+            rec["frames"], rec["step_mul"] = keep, rec["step_mul"] * 2
+            for f in drop:
+                self.writes.put((os.path.join(rec["dir"], f["f"]), None))
+
+    def _write_loop(self):
+        while True:
+            path, data = self.writes.get()
+            try:
+                if data is None:
+                    os.remove(path)
+                else:
+                    with open(path, "wb") as f:
+                        f.write(data)
+            except OSError as e:
+                log("timelapse: write failed:", e)
+
+    def _watch(self):
+        while True:
+            time.sleep(1.0)
+            with self.lock:
+                rec = self.rec
+                if rec and self.clock() - rec["last_pos"] > TL_END_AFTER:
+                    self._finish(rec)
+
+    def _finish(self, rec):
+        self.rec = None
+        self.cam.ring = None
+        try:
+            if rec["job"] in (None, "live"):
+                info = self._job_info(rec["wall"]) or {}
+                rec["job"] = info.get("job") or rec["job"]
+        except Exception:  # noqa: BLE001
+            pass
+        meta = {"id": rec["id"], "started": rec["wall"], "seconds": round(rec["last_pos"] - rec["started"]),
+                "job": rec["job"] if rec["job"] != "live" else None, "edge_mm": None if rec["edge"] is None else rec["edge"] / 1000.0,
+                "size": rec["size"], "frames": rec["frames"], "reads": dict(self._stats() or {}),
+                "plan": rec["plan_note"], "planned": len(rec["plan"].targets) if rec["plan"] else None,
+                "no_frame": rec.get("no_frame", 0)}
+        if not rec["frames"]:
+            shutil.rmtree(rec["dir"], ignore_errors=True)
+            log("timelapse: no frames (camera off?) - nothing kept")
+            return
+        self.writes.put((os.path.join(rec["dir"], "meta.json"), json.dumps(meta).encode()))
+        log("timelapse: %s done, %d frames over %ds" % (rec["id"], len(rec["frames"]), meta["seconds"]))
+        threading.Timer(2.0, self.prune).start()
+
+    # ---- stored timelapses
+    def _meta(self, rid):
+        try:
+            with open(os.path.join(self.path, rid, "meta.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def list(self):
+        out = []
+        try:
+            names = sorted((n for n in os.listdir(self.path) if TL_ID_RE.match(n)), reverse=True)
+        except OSError:
+            names = []
+        for n in names:
+            m = self._meta(n)
+            if not m:
+                continue
+            d = os.path.join(self.path, n)
+            size = sum(os.path.getsize(os.path.join(d, f["f"])) for f in m["frames"]
+                       if os.path.exists(os.path.join(d, f["f"])))
+            kinds = collections.Counter(f.get("kind") for f in m["frames"])
+            out.append({"id": n, "started": m["started"], "seconds": m["seconds"], "job": m.get("job"),
+                        "frames": len(m["frames"]), "bytes": size, "size": m.get("size"),
+                        "at_edge": kinds.get("edge", 0), "reads": m.get("reads"), "plan": m.get("plan"),
+                        "planned": m.get("planned")})
+        return out
+
+    def status(self):
+        with self.lock:
+            rec = self.rec
+            cur = {"id": rec["id"], "frames": len(rec["frames"]), "job": rec["job"], "plan": rec["plan_note"],
+                   "planned": len(rec["plan"].targets) if rec["plan"] else None} if rec else None
+        items = self.list()
+        keep, days = self._limits()
+        return {"enabled": bool(self.cfg.get("timelapse")), "recording": cur, "items": items,
+                "keep": keep, "days": days, "bytes": sum(i["bytes"] for i in items),
+                "max_bytes": TL_MAX_BYTES, "free": self._free()}
+
+    def frames(self, rid):
+        if not TL_ID_RE.match(rid or ""):
+            return None
+        m = self._meta(rid)
+        if not m:
+            return None
+        return m
+
+    def frame_path(self, rid, name):
+        if not TL_ID_RE.match(rid or "") or not re.match(r"^f\d{5}\.jpg$", name or ""):
+            return None
+        p = os.path.join(self.path, rid, name)
+        return p if os.path.isfile(p) else None
+
+    def avi(self, rid, fps=15):
+        m = self.frames(rid)
+        if not m or not m["frames"]:
+            return None
+        paths = [os.path.join(self.path, rid, f["f"]) for f in m["frames"]]
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            return None
+        size = m.get("size")
+        if not size:
+            with open(paths[0], "rb") as f:
+                size = jpeg_size(f.read(65536)) or (640, 480)
+        return avi_mjpeg(paths, fps, tuple(size))
+
+    def delete(self, rid):
+        if not TL_ID_RE.match(rid or ""):
+            return False
+        with self.lock:
+            if self.rec and self.rec["id"] == rid:
+                raise RuntimeError("that timelapse is still recording")
+        d = os.path.join(self.path, rid)
+        if not os.path.isdir(d):
+            return False
+        shutil.rmtree(d, ignore_errors=True)
+        return True
+
+    def _free(self):
+        try:
+            st = os.statvfs(self.path)
+            return st.f_bavail * st.f_frsize
+        except OSError:
+            return 0
+
+    def _limits(self):
+        keep, days = self.cfg.get("timelapse_keep"), self.cfg.get("timelapse_days")
+        return (int(keep) if keep else TL_KEEP), (int(days) if days is not None else TL_DAYS)
+
+    def prune(self):
+        """Auto-delete: beyond the number kept, older than the days kept, over TL_MAX_BYTES in
+        all, or while the SD card is short of space - oldest first. Never the one recording."""
+        with self.prune_lock:
+            keep, days = self._limits()
+            now = time.time()
+            items = self.list()  # newest first; the one recording has no meta.json yet
+            total, gone = 0, []
+            for i, it in enumerate(items):
+                total += it["bytes"]
+                old = days and it.get("started") and now - it["started"] > days * 86400
+                if i >= keep or total > TL_MAX_BYTES or old:
+                    gone.append(it)
+            left = [it for it in items if it not in gone]
+            while left and self._free() + sum(g["bytes"] for g in gone) < TL_MIN_FREE:
+                gone.append(left.pop())  # SD card nearly full: the oldest of the rest
+            for it in gone:
+                shutil.rmtree(os.path.join(self.path, it["id"]), ignore_errors=True)
+            if gone:
+                log("timelapse: auto-deleted %d old timelapse%s (%.1f MB)" % (
+                    len(gone), "" if len(gone) == 1 else "s", sum(g["bytes"] for g in gone) / 1048576.0))
+            return len(gone)
+
+    def run_cleanup(self, every=6 * 3600):
+        """Auto-delete at start and every few hours, so the age limit applies without new jobs."""
+        def loop():
+            while True:
+                try:
+                    self.prune()
+                except Exception as e:  # noqa: BLE001
+                    log("timelapse: cleanup failed:", e)
+                time.sleep(every)
+        threading.Thread(target=loop, name="tl-cleanup", daemon=True).start()
+
+
 class FrameCap:
     """Sends at most `fps` frames a second, whatever rate the camera itself runs at.
 
@@ -3621,6 +4302,7 @@ class Camera:
         self.tune = {"running": False}
         self.tune_lock = threading.Lock()
         self.events = None  # CameraEvents, set by main()
+        self.ring = None  # deque of (time, jpeg) of every camera frame while a timelapse records
 
     # ------------------------------------------------------------ state
 
@@ -3900,6 +4582,9 @@ class Camera:
                 continue
             bad = 0
             now = time.time()
+            ring = self.ring
+            if ring is not None:
+                ring.append((now, data))
             if not cap.allow(now):  # over the fps setting: skip, saves WiFi and CPU
                 stats.frame(now)
                 continue
@@ -3913,6 +4598,14 @@ class Camera:
                 raw0 = stats.raw
                 count, t0 = 0, now
         return False
+
+    def frame_at(self, t, within=0.3):
+        """The buffered camera frame taken closest to time t (needs self.ring)."""
+        ring = self.ring
+        if not ring:
+            return None
+        best = min(list(ring), key=lambda f: abs(f[0] - t))
+        return best[1] if abs(best[0] - t) <= within else None
 
     # ------------------------------------------------------------ autotune
 
@@ -4111,7 +4804,7 @@ def host_allowed(host_header, extra=None):
 
 
 def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None, jobs=None, power=None,
-                 wifi=None, viewers=None):
+                 wifi=None, viewers=None, timelapse=None):
     viewers = viewers or Viewers()
     health_cache = {"t": 0.0, "v": {}}
 
@@ -4273,6 +4966,48 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
                         h["wifi"] = wifi.summary()
                     health_cache["v"], health_cache["t"] = h, time.time()
                 return self._json(health_cache["v"])
+            if p == "/api/timelapses":
+                return self._json(timelapse.status() if timelapse else {"enabled": False, "items": []})
+            if p.startswith("/api/timelapses/") and timelapse:
+                rest = p[len("/api/timelapses/"):]
+                if rest.endswith(".json"):
+                    m = timelapse.frames(rest[:-5])
+                    return self._json(m) if m else self._json({"error": "no such timelapse"}, 404)
+                if rest.endswith(".avi"):
+                    try:
+                        fps = max(1, min(60, int((parse_qs(u.query).get("fps") or ["15"])[0])))
+                    except ValueError:
+                        fps = 15
+                    out = timelapse.avi(rest[:-4], fps)
+                    if not out:
+                        return self._json({"error": "no such timelapse"}, 404)
+                    length, chunks = out
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-msvideo")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Content-Disposition", 'attachment; filename="timelapse-%s.avi"' % rest[:-4])
+                    self.end_headers()
+                    if not head:
+                        try:
+                            for c in chunks:
+                                self.wfile.write(c)
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
+                    return
+                rid, _, name = rest.partition("/")
+                fp = timelapse.frame_path(rid, name)
+                if not fp:
+                    return self._json({"error": "no such frame"}, 404)
+                with open(fp, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "max-age=86400")  # frames never change
+                self.end_headers()
+                if not head:
+                    self.wfile.write(data)
+                return
             if p == "/api/wifi":
                 return self._json(wifi.history() if wifi else {"samples": []})
             if p == "/api/viewers":
@@ -4382,6 +5117,10 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
                     if not viewers.disconnect(int(body["id"]), minutes * 60):
                         return self._json({"error": "no such viewer"}, 404)
                     return self._json({"ok": True})
+                if p == "/api/timelapses/delete":
+                    if not timelapse or not timelapse.delete(str(body.get("id") or "")):
+                        return self._json({"error": "no such timelapse"}, 404)
+                    return self._json({"ok": True})
                 if p == "/api/viewers/allow":
                     viewers.unblock(str(body["ip"]))
                     return self._json({"ok": True})
@@ -4404,13 +5143,21 @@ def make_handler(cam, cfg, dashboard, updater, net=None, laser=None, ruida=None,
                             if not (1 <= v <= 10000):
                                 raise ValueError("%s out of range" % k)
                             upd[k] = v
-                    for k in ("flip_x", "flip_y"):
+                    for k in ("flip_x", "flip_y", "timelapse"):
                         if k in body:
                             if not isinstance(body[k], bool):
                                 raise ValueError("%s must be true or false" % k)
                             upd[k] = body[k]
+                    for k, lo, hi in (("timelapse_keep", 1, 100), ("timelapse_days", 0, 3650)):
+                        if k in body:
+                            v = body[k]
+                            if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+                                raise ValueError("%s must be a whole number %d-%d" % (k, lo, hi))
+                            upd[k] = v
                     cfg.update(**upd)
-                    if set(upd) - {"flip_x", "flip_y"}:
+                    if timelapse and ({"timelapse_keep", "timelapse_days"} & set(upd)):
+                        threading.Thread(target=timelapse.prune, daemon=True).start()
+                    if set(upd) - {"flip_x", "flip_y", "timelapse", "timelapse_keep", "timelapse_days"}:
                         cam.reopen.set()  # only camera settings need the camera reopened
                     return self._json({"ok": True, "config": cfg.public()})
                 if p == "/api/control":
@@ -4580,6 +5327,23 @@ def main():
         jobs.start()  # from the main thread: Ruida's own thread moves into a network namespace
     except OSError as e:
         log("job capture off: can't use %s (%s)" % (jobs_dir(), e))
+    def tl_job_info(start=None):
+        """The running job for the timelapse: its id, file, placement and where the head started."""
+        if not jobs:
+            return None
+        jid = jobs.store.match(start) if start is not None else jobs.running_job()
+        out = {"job": jid}
+        if jid and jid != "live":
+            data = jobs.store.read(jid)
+            geo = ruida_job_geometry(data) if data else None
+            if geo:
+                ref = (ruida.job or {}).get("ref")
+                out.update(data=data, placement="absolute" if geo["absolute"] else geo["placement"], ref=ref)
+        return out
+    timelapse = Timelapse(cam, cfg, progress=lambda: (ruida.job or {}).get("progress"),
+                          job_info=tl_job_info, stats=lambda: dict(ruida.pos_stats))
+    ruida.on_position = timelapse.on_position
+    timelapse.run_cleanup()
     ruida.start()
     power = PowerLog()
     power.start()
@@ -4590,7 +5354,8 @@ def main():
     srv = None
     for attempt in range(30):
         try:
-            srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(cam, cfg, dashboard, updater, net, laser, ruida, jobs, power, wifi))
+            srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(cam, cfg, dashboard, updater, net, laser, ruida, jobs, power, wifi,
+                                                                   timelapse=timelapse))
             break
         except OSError as e:
             log("port %d unavailable (%s), retrying..." % (port, e))
